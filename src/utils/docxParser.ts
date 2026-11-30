@@ -21,7 +21,9 @@ import { extractTextFromPdfDetailed, PdfExtractionResult } from './pdfExtractor'
 import {
   detectSectionHeader,
   detectSectionHeaderDetailed,
+  isExamHeaderOrInstructionLine,
   isSectionSubtitleLine,
+  removeDiacritics,
   SectionDetectionCandidate,
 } from './sectionDetector';
 import { extractTablesFromHtml } from './answerExtractionEngine/documentTableReader';
@@ -247,11 +249,40 @@ function cleanStrayBoldEdge(text: string): string {
 }
 
 /**
+ * Checks whether the remainder immediately following "Câu X" / "Bài X" is actually
+ * a question-range or exam-instruction continuation (e.g. "đến câu 6.", "- 6", "– câu 6",
+ * "Mỗi câu hỏi thí sinh chỉ chọn một phương án...") rather than a real question stem.
+ */
+function isRangeOrInstructionRemainder(rest: string): boolean {
+  const cleaned = rest
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\*{1,3}|_{1,3}|`+/g, '')
+    .trim();
+  if (!cleaned) return false;
+  const norm = removeDiacritics(cleaned);
+
+  if (
+    /^(?:den|toi|->|~)\s*(?:cau\s*)?\d+\b/i.test(norm) ||
+    /^(?:[-–—])\s*(?:cau\s*)?\d+\b[\s.,;:()]*$/i.test(norm) ||
+    /^(?:va|hoac)\s+(?:cau\s*)?\d+\b/i.test(norm) ||
+    /^,\s*\d+(?:\s*,\s*\d+)*\s*(?:$|[.:;])/i.test(norm) ||
+    /\b(?:thi\s+sinh\s+tra\s+loi\s+tu\s+cau|moi\s+cau(?:\s+hoi)?(?:\s+thi\s+sinh)?\s+chi\s+chon\s+(?:mot|1)\s+(?:phuong\s+an|dap\s+an|lua\s+chon)|trong\s+moi\s+y\s*\(?a\)?\s*[,;]\s*\(?b\)?)\b/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
  * Matches question headers STRICTLY at the start of a line across Word formatting
  * (bold, italic, underline, markdown headings, single-cell tables).
- * Standard syntax: ^\s*(?:Câu|CÂU|Bài|BÀI)\s+(\d+)[\s.:)]
- * - Never matches mid-sentence "câu 1" / "đến câu 15." inside section headers or prose.
- * - Case-sensitive on Câu/CÂU/Bài/BÀI so wrapped lowercase PDF continuation lines ("câu 15. Mỗi câu...") are ignored.
+ * Strict Question Anchor: /^(?:Câu|CÂU|Bài|BÀI)\s*(\d+)[\s.:)]/
+ * - Never matches mid-sentence "câu 1" / "đến câu 6." / "xem lại câu 2" inside section headers or prose.
+ * - Immediately rejects exam headers ("PHẦN I/II/III") and instruction/range lines ("Thí sinh trả lời từ câu 1 đến câu 6.").
+ * - Case-sensitive on Câu/CÂU/Bài/BÀI so wrapped lowercase PDF continuation lines ("câu 1 đến câu 6.") are ignored.
  * - Preserves whitelisted cognitive tags ([NB]/[TH]/[VD]/[VDC]/[M1]-[M4] or paren form) in `headerTag`
  *   while strictly protecting chemical formulas such as [H+], [OH-], [Fe3+], [Cu(NH3)4]2+.
  */
@@ -267,30 +298,52 @@ function matchQuestionStart(rawLine: string): { num: number; rest: string; heade
     }
   }
 
+  // Never allow exam section headers or instruction/range boilerplate to start a question
+  if (isExamHeaderOrInstructionLine(line)) {
+    return null;
+  }
+  const secCheck = detectSectionHeaderDetailed(line);
+  if (secCheck && secCheck.type !== 'ambiguous') {
+    return null;
+  }
+
   // Case A: Explicit cognitive tag right after "Câu X" even without trailing "." / ":" / ")",
   // e.g. "Câu 1 [TH]: ...", "Câu 1 (VD) ...", "CÂU 1 [NB]. ...", "Bài 1 (m2) ..."
   const taggedStartRegex =
-    /^(?:[\s#*>_|]*|<\/?(?:b|u|i|strong|em)>)*(?:Câu|CÂU|Bài|BÀI)\s+(\d+)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(\[\s*(?:[Nn][Bb]|[Tt][Hh]|[Vv][Dd][Cc]?|[Mm][1-4])\s*\]|\(\s*(?:[Nn][Bb]|[Tt][Hh]|[Vv][Dd][Cc]?|[Mm][1-4])\s*\))(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(?:(?:[.:)–—\-]+\s*|\s+)(.*)|\s*)$/;
+    /^(?:[\s#*>_|]*|<\/?(?:b|u|i|strong|em)>)*(?:Câu|CÂU|Bài|BÀI)\s*(\d+)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(\[\s*(?:[Nn][Bb]|[Tt][Hh]|[Vv][Dd][Cc]?|[Mm][1-4])\s*\]|\(\s*(?:[Nn][Bb]|[Tt][Hh]|[Vv][Dd][Cc]?|[Mm][1-4])\s*\))(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(?:(?:[.:)–—\-]+\s*|\s+)(.*)|\s*)$/;
   const taggedMatch = line.match(taggedStartRegex);
   if (taggedMatch) {
     const num = parseInt(taggedMatch[1], 10);
     if (!isNaN(num)) {
       const headerTag = taggedMatch[2].trim();
       const rest = cleanStrayBoldEdge(taggedMatch[3] || '');
+      if (isRangeOrInstructionRemainder(rest)) return null;
       return { num, rest, headerTag };
     }
   }
 
-  // Case B: Standard punctuated start-of-line header:
-  // "Câu 1.", "CÂU 1:", "Bài 1)", "Câu 1 - ...", "Câu 1 (0,25 điểm):", "Câu 1 (Biết).", or bare "Câu 1"
+  // Case B: Standard punctuated start-of-line anchor:
+  // "Câu 1.", "Câu1.", "CÂU 1:", "Bài 1)", "Câu 1 - ...", "Câu 1 (0,25 điểm):", "Câu 1 (Biết).", or bare "Câu 1"
   const punctuatedRegex =
-    /^(?:[\s#*>_|]*|<\/?(?:b|u|i|strong|em)>)*(?:Câu|CÂU|Bài|BÀI)\s+(\d+)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(?:\s*(\([^\)]*\)|\[[^\]]*\]))?(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(?:[.:)–—\-]+\s*|\s*$)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(.*)$/;
+    /^(?:[\s#*>_|]*|<\/?(?:b|u|i|strong|em)>)*(?:Câu|CÂU|Bài|BÀI)\s*(\d+)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(?:\s*(\([^\)]*\)|\[[^\]]*\]))?(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*([.:)–—\-]+\s*|\s*$)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*(.*)$/;
   const m = line.match(punctuatedRegex);
   if (m) {
     const num = parseInt(m[1], 10);
     if (isNaN(num)) return null;
 
     const rawBracket = m[2]?.trim();
+    const delimiter = (m[3] || '').trim();
+    const rawRest = cleanStrayBoldEdge(m[4] || '');
+
+    // Reject range syntax using dash delimiter: "Câu 1 - 6", "Câu 1 – câu 6", "Câu 1 - 15."
+    if (/^[–—\-]+$/.test(delimiter) && /^(?:câu\s*)?\d+\b[\s.,;:()]*$/i.test(rawRest)) {
+      return null;
+    }
+
+    if (isRangeOrInstructionRemainder(rawRest)) {
+      return null;
+    }
+
     const parsedTag = rawBracket ? parseCognitiveLevelToken(rawBracket) : null;
     const isScoreOrMetaBracket =
       !!rawBracket &&
@@ -301,17 +354,16 @@ function matchQuestionStart(rawLine: string): { num: number; rest: string; heade
 
     // Protect chemical ions/complexes like [H+], [OH-], [Fe3+], [Cu(NH3)4]2+ from ever being stripped as bracket metadata
     if (rawBracket && !parsedTag && !isScoreOrMetaBracket) {
-      const preservedRest = cleanStrayBoldEdge(`${rawBracket} ${m[3] || ''}`.trim());
+      const preservedRest = cleanStrayBoldEdge(`${rawBracket} ${rawRest}`.trim());
       return { num, rest: preservedRest, headerTag: undefined };
     }
 
     const headerTag = parsedTag ? rawBracket : undefined;
-    const rest = cleanStrayBoldEdge(m[3] || '');
-    return { num, rest, headerTag };
+    return { num, rest: rawRest, headerTag };
   }
 
   // Case C: Unpunctuated space after number at start of line: "Câu 1 Chất nào sau đây..."
-  // Strictly reject Vietnamese range/prose connectors ("Câu 1 đến câu 15...", "Câu 1 và câu 2...")
+  // Strictly reject Vietnamese range/prose connectors ("Câu 1 đến câu 6...", "Câu 1 và câu 2...", "Câu 1 - 6")
   const spaceStartRegex =
     /^(?:[\s#*>_|]*|<\/?(?:b|u|i|strong|em)>)*(?:Câu|CÂU|Bài|BÀI)\s+(\d+)(?:[\s*_]*|<\/?(?:b|u|i|strong|em)>)*\s+(.+)$/;
   const spaceMatch = line.match(spaceStartRegex);
@@ -321,13 +373,29 @@ function matchQuestionStart(rawLine: string): { num: number; rest: string; heade
     if (
       !isNaN(num) &&
       rest &&
-      !/^(?:đến|tới|và|của|hoặc|là|có|được|thuộc|nằm|gồm|trong|ở)\b/i.test(rest)
+      !isRangeOrInstructionRemainder(rest) &&
+      !/^(?:đến|tới|và|của|hoặc|là|có|được|thuộc|nằm|gồm|trong|ở|[-–—~]|->|\d+\b)/i.test(rest)
     ) {
       return { num, rest, headerTag: undefined };
     }
   }
 
   return null;
+}
+
+/**
+ * Guardrail checking whether a collected question block contains ONLY header/instruction/range junk
+ * (e.g. "đến câu 6.", "Thí sinh trả lời từ câu 1 đến câu 6.") with no real question text.
+ */
+function isJunkInstructionBlock(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return true;
+  const nonEmptyLines = trimmed
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return true;
+  return nonEmptyLines.every(l => isExamHeaderOrInstructionLine(l) || isSectionSubtitleLine(l));
 }
 
 /**
@@ -786,6 +854,7 @@ export function parseExamContent(
 
   const normalizedBodyText = examBodyText.trim() ? examBodyText : rawText;
   const lines = normalizedBodyText
+    .replace(/\u2028|\u2029/g, '\n')
     .split(/\r?\n/)
     .map(l => l.trim())
     .filter(Boolean);
@@ -832,12 +901,17 @@ export function parseExamContent(
 
   const flushActiveBlock = () => {
     if (activeBlock && activeBlock.lines.length > 0) {
-      questionBlocks.push({
-        promptNum: activeBlock.promptNum,
-        sectionId: activeBlock.sectionId,
-        headerTag: activeBlock.headerTag,
-        rawText: activeBlock.lines.join('\n').trim(),
-      });
+      const joinedRawText = activeBlock.lines.join('\n').trim();
+      if (!isJunkInstructionBlock(joinedRawText)) {
+        questionBlocks.push({
+          promptNum: activeBlock.promptNum,
+          sectionId: activeBlock.sectionId,
+          headerTag: activeBlock.headerTag,
+          rawText: joinedRawText,
+        });
+      }
+      activeBlock = null;
+    } else {
       activeBlock = null;
     }
   };
@@ -857,13 +931,12 @@ export function parseExamContent(
     if (secCandidate) {
       flushActiveBlock();
 
-      // Merge up to 3 immediate subtitle/instruction lines (e.g. "Thí sinh trả lời từ câu 1 đến câu 15...", "(2,0 điểm)")
+      // Merge up to 4 immediate subtitle/instruction lines (e.g. "Thí sinh trả lời từ câu 1 đến câu 6...", "(2,0 điểm)")
       let combinedRawTitle = secCandidate.rawTitle;
       let resolvedCandidate = secCandidate;
 
-      for (let lookahead = 1; lookahead <= 3 && idx + 1 < lines.length; lookahead++) {
+      for (let lookahead = 1; lookahead <= 4 && idx + 1 < lines.length; lookahead++) {
         const nextLine = lines[idx + 1];
-        if (matchQuestionStart(nextLine)) break;
         if (/^[\-–—*_\s|]*HẾT[\-–—*_\s|]*$/i.test(nextLine) || /^(?:BẢNG\s+)?ĐÁP\s*ÁN/i.test(nextLine)) break;
 
         const nextHeader = detectSectionHeaderDetailed(nextLine);
@@ -872,20 +945,23 @@ export function parseExamContent(
           break;
         }
 
-        // Also absorb wrapped PDF continuation lines like "...từ câu 1 đến" + "câu 15. Mỗi câu hỏi..."
+        // Check header/instruction & wrapped range continuations BEFORE matchQuestionStart
+        // so wrapped "...từ\ncâu 1 đến câu 6." is ALWAYS absorbed into the section header, never turned into a question!
         const isWrappedRangeContinuation =
-          /(?:từ|đến|tới)\s*$/i.test(combinedRawTitle) && /^câu\s+\d+\b/i.test(nextLine);
+          /(?:từ|đến|tới)\s*$/i.test(combinedRawTitle) && /^(?:câu|Câu)\s*\d+\b/i.test(nextLine);
 
-        if (isSectionSubtitleLine(nextLine) || isWrappedRangeContinuation) {
+        if (isExamHeaderOrInstructionLine(nextLine) || isSectionSubtitleLine(nextLine) || isWrappedRangeContinuation) {
           const merged = detectSectionHeaderDetailed(`${combinedRawTitle} ${nextLine}`);
           if (merged && merged.type !== 'ambiguous') {
             resolvedCandidate = merged;
           }
           combinedRawTitle = `${combinedRawTitle} — ${nextLine.replace(/[*_`#|]+/g, '').trim()}`;
           idx++;
-        } else {
-          break;
+          continue;
         }
+
+        if (matchQuestionStart(nextLine)) break;
+        break;
       }
 
       const secId = `sec_${sectionTrackers.length + 1}`;
@@ -903,12 +979,19 @@ export function parseExamContent(
       continue;
     }
 
+    // 2. Header Filtering: Always skip exam instruction / boilerplate lines even if an active question block is open
+    //    (e.g. "Thí sinh trả lời từ câu 1 đến câu 6.", "Mỗi câu hỏi thí sinh chỉ chọn một phương án.",
+    //     "Trong mỗi ý a), b), c), d) ở từng câu...")
+    if (isExamHeaderOrInstructionLine(line)) {
+      continue;
+    }
+
     // Ignore standalone exam instruction subtitles appearing outside any active question
     if (!activeBlock && isSectionSubtitleLine(line)) {
       continue;
     }
 
-    // 2. Check for Question start STRICTLY at line start:
+    // 3. Check for Question start STRICTLY at line start:
     //    "Câu 1.", "CÂU 1:", "Bài 1)", "Câu 1 [TH]:", "Câu 1 (VD)..."
     const qMatch = matchQuestionStart(line);
     if (qMatch) {

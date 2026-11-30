@@ -6,7 +6,7 @@ import {
   Part3TableDiagnostics,
 } from './answerExtractionEngine/algorithmicExtractor';
 import type { RawDocumentTable } from './answerExtractionEngine/types';
-import { detectSectionHeader } from './sectionDetector';
+import { detectSectionHeader, isExamHeaderOrInstructionLine } from './sectionDetector';
 
 export interface SectionAnswersMatrix {
   part1: Map<
@@ -244,8 +244,8 @@ function parseAnswerKeySectionLines(lines: string[], matrix: SectionAnswersMatri
       continue;
     }
 
-    // Skip separator lines like |---|---|
-    if (/^[\-:|\s]+$/.test(line)) continue;
+    // Skip separator lines like |---|---| and general exam instruction lines
+    if (/^[\-:|\s]+$/.test(line) || isExamHeaderOrInstructionLine(line)) continue;
 
     // --- PART I PARSING ---
     if (currentSection === 'part1' || !currentSection) {
@@ -547,8 +547,12 @@ function parseDetailedSolutionsSection(lines: string[], matrix: SectionAnswersMa
       continue;
     }
 
-    const qHeaderMatch = line.match(/^Câu\s+(\d+)[\s.:\-–—]+(.*)$/i);
-    if (qHeaderMatch) {
+    if (isExamHeaderOrInstructionLine(line)) {
+      continue;
+    }
+
+    const qHeaderMatch = line.match(/^(?:Câu|CÂU|Bài|BÀI)\s*(\d+)\s*[:.)]\s*(.*)$/);
+    if (qHeaderMatch && !/^(?:đến|tới)\s+câu\b/i.test(qHeaderMatch[2] || '')) {
       finalizeExplanation();
       currentQNum = parseInt(qHeaderMatch[1], 10);
       if (qHeaderMatch[2]) {

@@ -5,7 +5,7 @@
 
 import { RawDocumentTable, ExtractedAnswerItem } from './types';
 import type { AnswerTableCandidate } from '../../types';
-import { removeDiacritics } from '../sectionDetector';
+import { isExamHeaderOrInstructionLine, removeDiacritics } from '../sectionDetector';
 
 export type AnswerTableSectionScope = 'part1' | 'part2' | 'part3' | null;
 
@@ -2083,8 +2083,14 @@ function processTextLists(
   const p2Block = extractSectionSubstringByRegex(answerFocusText, p2Start, [...p3Start, ...solStart]);
   const p3Block = extractSectionSubstringByRegex(answerFocusText, p3Start, solStart);
 
+  const stripHeaderLines = (block: string) =>
+    block
+      .split(/\r?\n/)
+      .filter(l => !isExamHeaderOrInstructionLine(l))
+      .join('\n');
+
   // --- Part 1 inline regex (strictly uppercase A-D so lowercase Part II sub-labels a/b/c/d never match) ---
-  const p1Text = p1Block || (part1Map.size === 0 && !p2Block && !p3Block ? answerFocusText : '');
+  const p1Text = stripHeaderLines(p1Block || (part1Map.size === 0 && !p2Block && !p3Block ? answerFocusText : ''));
   if (p1Text) {
     const p1Matches = [...p1Text.matchAll(/(?:^|\s|[,;|])(?:(?:Câu|CÂU)\s*)?(\d+)\s*[:.\-–]\s*([A-D])(?=[,\s;|]|$)/g)];
     for (const m of p1Matches) {
@@ -2108,7 +2114,7 @@ function processTextLists(
   }
 
   // --- Part 2 inline regex ---
-  const p2Text = p2Block || (part2Map.size === 0 ? answerFocusText : '');
+  const p2Text = stripHeaderLines(p2Block || (part2Map.size === 0 ? answerFocusText : ''));
   if (p2Text) {
     const p2QuestionBlocks = [
       ...p2Text.matchAll(
@@ -2123,7 +2129,7 @@ function processTextLists(
   }
 
   // --- Part 3 inline regex ---
-  const p3Text = p3Block || (part3Map.size === 0 && !p1Block && !p2Block ? answerFocusText : '');
+  const p3Text = stripHeaderLines(p3Block || (part3Map.size === 0 && !p1Block && !p2Block ? answerFocusText : ''));
   if (p3Text) {
     const p3Matches = [
       ...p3Text.matchAll(
@@ -2203,14 +2209,23 @@ function parseDetailedSolutions(text: string): {
     upper.indexOf('HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM')
   );
 
-  const solSection = solIndex !== -1 ? text.substring(solIndex) : text;
+  const solSectionRaw = solIndex !== -1 ? text.substring(solIndex) : text;
+  const solSection = solSectionRaw
+    .split(/\r?\n/)
+    .filter(l => !isExamHeaderOrInstructionLine(l))
+    .join('\n');
 
-  // Match: "Câu 1[:.-] ... Chọn [A-D]"
-  const qMatches = [...solSection.matchAll(/Câu\s*(\d+)[\s.:\-–]+([\s\S]*?)(?=(?:Câu\s*\d+|$))/gi)];
+  // Strict start-of-line anchor: "Câu 1:" / "Câu 1." / "Bài 1:" (never matches mid-sentence "từ câu 1 đến câu 6")
+  const qMatches = [
+    ...solSection.matchAll(
+      /(?:^|\n)[ \t]*(?:\*{1,3})?(?:Câu|CÂU|Bài|BÀI)\s*(\d+)(?:\*{1,3})?\s*[:.)](?!\s*(?:đến|tới)\s+câu)([\s\S]*?)(?=(?:\n[ \t]*(?:\*{1,3})?(?:Câu|CÂU|Bài|BÀI)\s*\d+(?:\*{1,3})?\s*[:.)]|$))/g
+    ),
+  ];
 
   for (const match of qMatches) {
     const qNum = parseInt(match[1], 10);
     const content = match[2].trim();
+    if (!content) continue;
     detailedSolutions.set(`I.${qNum}`, content);
 
     // Look for explicit choice statement: "Chọn A", "Chọn đáp án B", "=> Chọn C"

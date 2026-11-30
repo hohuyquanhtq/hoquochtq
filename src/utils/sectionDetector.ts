@@ -102,18 +102,92 @@ function looksLikeProseAfterHeader(normRest: string): boolean {
 }
 
 /**
+ * Detects whether a line is a general exam section header or instruction boilerplate
+ * that must NEVER be treated as a question start or question body.
+ * Covers:
+ * - "PHẦN I", "PHẦN II", "PHẦN III" (and Arabic/Unicode variants)
+ * - "Thí sinh trả lời từ câu ... đến câu ..." / "từ câu ... tới câu ..."
+ * - "Mỗi câu hỏi thí sinh chỉ chọn một phương án"
+ * - "Trong mỗi ý a), b), c), d) ở từng câu / ở mỗi câu..."
+ * - Pure wrapped question-range fragments like "câu 1 đến câu 6.", "Câu 1 - 6"
+ */
+export function isExamHeaderOrInstructionLine(rawLine: string): boolean {
+  const cleaned = cleanSectionHeaderLine(rawLine);
+  if (!cleaned) return false;
+  const norm = removeDiacritics(cleaned);
+  if (!norm) return false;
+
+  // 1. Range-only or wrapped range continuation lines: "câu 1 đến câu 6.", "từ câu 1 đến câu 15", "Câu 1 - 6"
+  if (
+    /^(?:tu\s+)?(?:cau|bai)\s*\d+\s*(?:den|toi|[-–—~]|->)\s*(?:cau\s*)?\d+\b[\s.,;:()]*$/i.test(norm) ||
+    /^(?:den|toi)\s+cau\s*\d+\b[\s.,;:()]*$/i.test(norm)
+  ) {
+    return true;
+  }
+
+  // 2. Explicit exam instruction sentences (matched anywhere in short/medium instruction lines, even with prefixes)
+  if (cleaned.length <= 600) {
+    const hasAnswerRangeInstruction =
+      /\b(?:thi\s+sinh\s+tra\s+loi\s+tu\s+cau\s*\d+\s*(?:den|toi)\s*(?:cau\s*)?\d+|tra\s+loi\s+tu\s+cau\s*\d+\s*(?:den|toi)\s*(?:cau\s*)?\d+|tu\s+cau\s*\d+\s*(?:den|toi)\s*cau\s*\d+\s*[.,;:]?\s*(?:moi\s+cau|trong\s+moi\s+y|thi\s+sinh|$))/i.test(
+        norm
+      );
+    const hasSingleChoiceInstruction =
+      /\bmoi\s+cau(?:\s+hoi)?(?:\s+thi\s+sinh)?\s+chi\s+chon\s+(?:mot|1)\s+(?:phuong\s+an|dap\s+an|lua\s+chon)\b/i.test(
+        norm
+      );
+    const hasTrueFalseInstruction =
+      /\btrong\s+moi\s+y\s*\(?a\)?\s*[,;]\s*\(?b\)?\s*[,;]\s*\(?c\)?\s*[,;]\s*\(?d\)?(?:\s+o\s+(?:tung|moi)\s+cau)?/i.test(
+        norm
+      ) ||
+      /\b(?:o\s+(?:tung|moi)\s+cau\s*,?\s*thi\s+sinh\s+chon\s+dung\s+hoac\s+sai|thi\s+sinh\s+chon\s+dung\s+hoac\s+sai)\b/i.test(
+        norm
+      );
+    const hasPartHeaderPrefix =
+      /^(?:(?:\d+|[a-z])\s*[.)]\s*)?(?:phan|muc)\s*(?:iii|ii|i|3|2|1)\b/i.test(norm);
+
+    // Protect real questions that happen to mention a phrase in a long chemistry prompt ONLY if they start with "Câu X." and are not a header/instruction line
+    const startsLikeNumberedQuestion = /^(?:cau|bai)\s*\d+\s*[.:)]/i.test(norm);
+
+    if (!startsLikeNumberedQuestion) {
+      if (hasAnswerRangeInstruction || hasSingleChoiceInstruction || hasTrueFalseInstruction) {
+        return true;
+      }
+      if (
+        hasPartHeaderPrefix &&
+        (matchExplicitTypeKeyword(norm) !== null ||
+          /\b(?:trac\s+nghiem|thi\s+sinh|tra\s+loi|chon|diem)\b/i.test(norm) ||
+          norm.split(/\s+/).length <= 8)
+      ) {
+        return true;
+      }
+    } else if (
+      // Even if a wrapped line starts with "Câu 1. ..." or "câu 1 đến câu 6...", reject if it's purely a range/instruction line
+      /^(?:cau|bai)\s*\d+\s*[.:)]?\s*(?:den|toi)\s*(?:cau\s*)?\d+/i.test(norm) ||
+      /^(?:cau|bai)\s*\d+\s*[.:)]?\s*(?:moi\s+cau\s+hoi\s+thi\s+sinh|trong\s+moi\s+y\s+a)/i.test(norm)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
  * Checks if a line is just an exam instruction sub-line directly under a section header,
  * e.g. "TRẮC NGHIỆM ĐÚNG SAI" or "Thí sinh trả lời từ câu 1 đến câu 4..." or "(2,0 điểm)".
  */
 export function isSectionSubtitleLine(rawLine: string): boolean {
   const cleaned = cleanSectionHeaderLine(rawLine);
-  if (!cleaned || cleaned.length > 360) return false;
-  if (/^(?:cau|bai)\s+\d+/i.test(removeDiacritics(cleaned))) return false;
+  if (!cleaned || cleaned.length > 600) return false;
+
+  if (isExamHeaderOrInstructionLine(rawLine)) return true;
 
   const norm = removeDiacritics(cleaned);
+  if (/^(?:cau|bai)\s*\d+/i.test(norm)) return false;
+
   if (matchExplicitTypeKeyword(norm) !== null) return true;
   if (
-    /^(?:thi\s+sinh\s+tra\s+loi|tra\s+loi\s+tu\s+cau|chon\s+(?:mot|1)\s+phuong\s+an|trong\s+moi\s+y|moi\s+cau(?:\s+hoi)?(?:\s+thi\s+sinh)?\s+chi\s+chon|ghi\s+(?:ro\s+)?ket\s+qua|dien\s+(?:ro\s+)?ket\s+qua|lam\s+tron\s+ket\s+qua)\b/i.test(
+    /^(?:thi\s+sinh\s+tra\s+loi|tra\s+loi\s+tu\s+cau|chon\s+(?:mot|1)\s+phuong\s+an|trong\s+moi\s+y|moi\s+cau(?:\s+hoi)?(?:\s+thi\s+sinh)?\s+chi\s+chon|ghi\s+(?:ro\s+)?ket\s+qua|dien\s+(?:ro\s+)?ket\s+qua|lam\s+tron\s+ket\s+qua|moi\s+cau\s+tra\s+loi\s+dung)\b/i.test(
       norm
     )
   ) {
@@ -131,6 +205,7 @@ export function isSectionSubtitleLine(rawLine: string): boolean {
  * - Punctuated/unpunctuated titles: PHẦN I:, Phần I., phần ii đúng sai
  * - Full GDPT 2018 headers with inline instructions:
  *   "PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn. Thí sinh trả lời từ câu 1 đến câu 15..."
+ *   "PHẦN III. Câu trắc nghiệm yêu cầu trả lời ngắn. Thí sinh trả lời từ câu 1 đến câu 6."
  * - Shorthand Roman headers: I. TRẮC NGHIỆM, II. ĐÚNG SAI, III. TRẢ LỜI NGẮN
  * - Semantic headers without Roman numerals: Trắc nghiệm đúng sai, Câu hỏi trả lời ngắn
  * - Ambiguous headers requiring teacher confirmation: PHẦN IV, PHẦN A, TỰ LUẬN
@@ -138,7 +213,7 @@ export function isSectionSubtitleLine(rawLine: string): boolean {
  */
 export function detectSectionHeaderDetailed(rawLine: string): SectionDetectionCandidate | null {
   const cleaned = cleanSectionHeaderLine(rawLine);
-  if (!cleaned || cleaned.length > 360) return null;
+  if (!cleaned || cleaned.length > 600) return null;
 
   // Never treat pure separator / dashes / answer key lines / questions as section headers
   if (/^[\-–—=_|.\s]+$/.test(cleaned)) return null;
@@ -148,12 +223,14 @@ export function detectSectionHeaderDetailed(rawLine: string): SectionDetectionCa
   if (!norm) return null;
 
   // Reject lines starting with Question / Answer markers or prose prepositions
-  if (/^(?:cau\s+\d+|bai\s+\d+|o\s+phan|tai\s+phan|trong\s+phan|tu\s+phan|cua\s+phan|dap\s+an\s+phan)\b/i.test(norm)) {
+  if (/^(?:cau\s*\d+|bai\s*\d+|o\s+phan|tai\s+phan|trong\s+phan|tu\s+phan|cua\s+phan|dap\s+an\s+phan)\b/i.test(norm)) {
     return null;
   }
 
-  // 1. Check "PHẦN / MỤC <Roman/Arabic>" pattern (ordered III -> II -> I)
-  const phanMatch = norm.match(/^(?:phan|muc)\s+(?:(iii|3)|(ii|2)|(i|1))\b([\s.:–—\-\/]*)(.*)$/i);
+  // 1. Check "PHẦN / MỤC <Roman/Arabic>" pattern (ordered III -> II -> I), allowing optional leading list index like "3. PHẦN III."
+  const phanMatch = norm.match(
+    /^(?:(?:\d+|[a-z])\s*[.)]\s*)?(?:phan|muc)\s*(?:(iii|3)|(ii|2)|(i|1))\b([\s.:–—\-\/]*)(.*)$/i
+  );
   if (phanMatch) {
     const isPart3 = !!phanMatch[1];
     const isPart2 = !!phanMatch[2];
@@ -186,12 +263,13 @@ export function detectSectionHeaderDetailed(rawLine: string): SectionDetectionCa
         rest
       );
     const hasExamInstructionPhrase =
-      /\b(?:thi\s+sinh\s+tra\s+loi|tra\s+loi\s+tu\s+cau|chi\s+chon\s+(?:mot|1)\s+phuong\s+an|chon\s+dung\s+hoac\s+sai|ghi\s+(?:ro\s+)?ket\s+qua)\b/i.test(
+      /\b(?:thi\s+sinh\s+tra\s+loi|tra\s+loi\s+tu\s+cau|chi\s+chon\s+(?:mot|1)\s+phuong\s+an|chon\s+dung\s+hoac\s+sai|ghi\s+(?:ro\s+)?ket\s+qua|lam\s+tron\s+ket\s+qua|o\s+(?:tung|moi)\s+cau)\b/i.test(
         rest
       );
     const hasDelimiter = /[.:–—\-\/]/.test(sep) || /^\([^)]*\)\s*[.:–—\-\/]/.test(rawRest);
 
-    if (looksLikeProseAfterHeader(rest)) {
+    // Only reject as prose when there is NO explicit exam-section keyword and NO standard exam instruction phrase
+    if (!explicitType && !hasExamInstructionPhrase && looksLikeProseAfterHeader(rest)) {
       return null;
     }
 
