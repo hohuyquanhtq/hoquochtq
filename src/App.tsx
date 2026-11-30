@@ -316,13 +316,39 @@ export default function App() {
         setSubmissions(sws.submissions);
         setStudentHubProfiles(sws.hubProfiles || []);
         StorageService.saveSubmissions(sws.submissions, uid);
+
+        if (
+          sws.hubLinkMatch?.matched &&
+          sws.hubLinkMatch.classCode &&
+          (!user.hubSynced ||
+            user.hubClassCode !== sws.hubLinkMatch.classCode ||
+            (sws.hubLinkMatch.studentCode && user.hubStudentCode !== sws.hubLinkMatch.studentCode) ||
+            user.className !== sws.hubLinkMatch.classCode)
+        ) {
+          const preservedManual =
+            user.manualClassName ||
+            (user.className && user.className !== sws.hubLinkMatch.classCode
+              ? user.className
+              : undefined);
+          setLocalUpdatedProfile({
+            ...user,
+            className: sws.hubLinkMatch.classCode,
+            ...(preservedManual ? { manualClassName: preservedManual } : {}),
+            hubClassCode: sws.hubLinkMatch.classCode,
+            hubClassName: sws.hubLinkMatch.className || user.hubClassName,
+            hubStudentCode: sws.hubLinkMatch.studentCode || user.hubStudentCode,
+            hubSynced: true,
+            hubSyncedAt: new Date().toISOString(),
+            hubProfileDocId: sws.hubLinkMatch.hubDocId || user.hubProfileDocId,
+          });
+        }
       }
     } catch (err) {
       console.warn('[HQTest Workspace] Could not sync remote workspace:', err);
     } finally {
       setIsLoadingWorkspace(false);
     }
-  }, []);
+  }, [setLocalUpdatedProfile]);
 
   useEffect(() => {
     if (authState === 'authenticated' && userProfile) {

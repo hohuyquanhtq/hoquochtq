@@ -43,7 +43,11 @@ import {
   isDefaultSuperAdminEmail,
   isSuperAdminRole,
 } from '../constants/superAdmin';
-import { reconcileHubProfilesByEmailOnAuth } from './hubService';
+import {
+  normalizeHubEmail,
+  reconcileHubProfilesByEmailOnAuth,
+  syncAndLinkStudentWithHubByEmail,
+} from './hubService';
 
 export {
   DEFAULT_SUPER_ADMIN_EMAILS,
@@ -461,7 +465,7 @@ export async function createOrSyncUserProfileDoc(
   draft: Omit<PendingProfileDraft, 'uid' | 'email'>
 ): Promise<{ user: User; warningMessage?: string }> {
   const nowIso = new Date().toISOString();
-  const email = (fbUser.email || '').trim().toLowerCase();
+  const email = normalizeHubEmail(fbUser.email);
   const isDefaultSuperAdmin = isDefaultSuperAdminEmail(email);
 
   const safeRole: UserRole = isDefaultSuperAdmin
@@ -476,6 +480,7 @@ export async function createOrSyncUserProfileDoc(
     : 'active';
 
   let resolvedClassName = (draft.className || '').trim();
+  const typedManualClassName = safeRole === 'student' && resolvedClassName ? resolvedClassName : undefined;
   let warningMessage: string | undefined;
 
   const userPayload = stripUndefinedDeep({
@@ -499,6 +504,7 @@ export async function createOrSyncUserProfileDoc(
     ...(draft.school?.trim() ? { school: draft.school.trim().slice(0, 200) } : {}),
     ...(draft.department?.trim() ? { department: draft.department.trim().slice(0, 150) } : {}),
     ...(resolvedClassName ? { className: resolvedClassName.slice(0, 80) } : {}),
+    ...(typedManualClassName ? { manualClassName: typedManualClassName.slice(0, 80) } : {}),
     createdAt: nowIso,
     updatedAt: nowIso,
     serverCreatedAt: serverTimestamp(),
@@ -560,6 +566,7 @@ export async function createOrSyncUserProfileDoc(
       school: userPayload.school,
       department: userPayload.department,
       className: resolvedClassName || userPayload.className,
+      manualClassName: typedManualClassName,
       createdAt: nowIso,
       updatedAt: nowIso,
     },
@@ -647,6 +654,13 @@ function parseUserDoc(
     phone: typeof raw.phone === 'string' ? raw.phone : undefined,
     school: typeof raw.school === 'string' ? raw.school : undefined,
     className: typeof raw.className === 'string' ? raw.className : undefined,
+    manualClassName: typeof raw.manualClassName === 'string' ? raw.manualClassName : undefined,
+    hubClassCode: typeof raw.hubClassCode === 'string' ? raw.hubClassCode : undefined,
+    hubClassName: typeof raw.hubClassName === 'string' ? raw.hubClassName : undefined,
+    hubStudentCode: typeof raw.hubStudentCode === 'string' ? raw.hubStudentCode : undefined,
+    hubSynced: raw.hubSynced === true,
+    hubSyncedAt: toIsoString(raw.hubSyncedAt),
+    hubProfileDocId: typeof raw.hubProfileDocId === 'string' ? raw.hubProfileDocId : undefined,
     approvedBy: typeof raw.approvedBy === 'string' ? raw.approvedBy : undefined,
     approvedAt: toIsoString(raw.approvedAt),
     createdAt: toIsoString(raw.createdAt) || new Date().toISOString(),
@@ -1321,13 +1335,42 @@ export async function syncUserProfileByUid(
     }
 
     const verifiedRaw = verifySnap.data() as Record<string, unknown>;
-    const verifiedUser = parseUserDoc(currentFbUser.uid, currentFbUser, verifiedRaw, hasTrustedAdminAuthority);
+    let verifiedUser = parseUserDoc(currentFbUser.uid, currentFbUser, verifiedRaw, hasTrustedAdminAuthority);
 
     if (wantsAdminRole && (!isSuperAdminRole(verifiedUser.role) || !isApprovedAccountStatus(verifiedUser.status))) {
       return {
         success: false,
         errorMessage: 'Đồng bộ không đạt quyền Super Admin hợp lệ trên Firestore.',
       };
+    }
+
+    if (verifiedUser.role === 'student' && cleanEmail) {
+      const hubMatch = await syncAndLinkStudentWithHubByEmail({
+        uid: currentFbUser.uid,
+        email: cleanEmail,
+        studentName: verifiedUser.name,
+        manualClassName: verifiedUser.manualClassName || verifiedUser.className || options.className?.trim(),
+        updateHqTestUserDoc: true,
+      }).catch(() => null);
+
+      if (hubMatch?.matched && hubMatch.classCode) {
+        const preservedManual =
+          verifiedUser.manualClassName ||
+          (verifiedUser.className && verifiedUser.className !== hubMatch.classCode
+            ? verifiedUser.className
+            : undefined);
+        verifiedUser = {
+          ...verifiedUser,
+          className: hubMatch.classCode,
+          ...(preservedManual ? { manualClassName: preservedManual } : {}),
+          hubClassCode: hubMatch.classCode,
+          hubClassName: hubMatch.className || verifiedUser.hubClassName,
+          hubStudentCode: hubMatch.studentCode || verifiedUser.hubStudentCode,
+          hubSynced: true,
+          hubSyncedAt: new Date().toISOString(),
+          hubProfileDocId: hubMatch.hubDocId || verifiedUser.hubProfileDocId,
+        };
+      }
     }
 
     clearPendingDraft();
@@ -1364,7 +1407,7 @@ export async function loginWithEmailPassword(
     };
   }
 
-  const cleanEmail = email.trim().toLowerCase();
+  const cleanEmail = normalizeHubEmail(email);
   if (!cleanEmail || !isValidEmailFormat(cleanEmail)) {
     return { success: false, errorMessage: 'Vui lòng nhập địa chỉ email hợp lệ.' };
   }
@@ -1385,14 +1428,42 @@ export async function loginWithEmailPassword(
       };
     }
 
-    // Auto-claim any pending_registration profiles & merge duplicates by normalized email (zero password changes)
-    await reconcileHubProfilesByEmailOnAuth({
-      uid: cred.user.uid,
-      email: cleanEmail,
-      displayName: profile.name,
-    }).catch(() => {});
+    let resolvedProfile = profile;
+    if (profile.role === 'student') {
+      // Auto-match Hub roster & activate pending Hub records by normalized email (zero password changes)
+      const hubMatch = await syncAndLinkStudentWithHubByEmail({
+        uid: cred.user.uid,
+        email: cleanEmail,
+        studentName: profile.name,
+        manualClassName: profile.manualClassName || profile.className,
+        updateHqTestUserDoc: true,
+      }).catch(() => null);
 
-    return { success: true, user: profile };
+      if (hubMatch?.matched && hubMatch.classCode) {
+        const preservedManual =
+          profile.manualClassName ||
+          (profile.className && profile.className !== hubMatch.classCode ? profile.className : undefined);
+        resolvedProfile = {
+          ...profile,
+          className: hubMatch.classCode,
+          ...(preservedManual ? { manualClassName: preservedManual } : {}),
+          hubClassCode: hubMatch.classCode,
+          hubClassName: hubMatch.className || profile.hubClassName,
+          hubStudentCode: hubMatch.studentCode || profile.hubStudentCode,
+          hubSynced: true,
+          hubSyncedAt: new Date().toISOString(),
+          hubProfileDocId: hubMatch.hubDocId || profile.hubProfileDocId,
+        };
+      }
+    } else {
+      await reconcileHubProfilesByEmailOnAuth({
+        uid: cred.user.uid,
+        email: cleanEmail,
+        displayName: profile.name,
+      }).catch(() => {});
+    }
+
+    return { success: true, user: resolvedProfile };
   } catch (err) {
     if (err instanceof ProfileAccessError) {
       return {
@@ -1478,7 +1549,7 @@ export async function registerStudentAccount(
   }
 
   const cleanName = input.name.trim();
-  const cleanEmail = input.email.trim().toLowerCase();
+  const cleanEmail = normalizeHubEmail(input.email);
   if (cleanName.length < 2) {
     return { success: false, errorMessage: 'Vui lòng nhập đầy đủ Họ và tên (ít nhất 2 ký tự).' };
   }
@@ -1514,16 +1585,40 @@ export async function registerStudentAccount(
       classCode: input.classCode?.trim(),
     });
 
-    // Auto-claim any pending_registration profiles imported via Excel for this exact normalized email
-    await reconcileHubProfilesByEmailOnAuth({
+    // Auto-match Hub roster (hub_students / hub_learning_profiles / hub_classes) by normalized email,
+    // activate pending Hub status -> "Đã kích hoạt" with HQTest uid, and assign canonical Hub classCode/studentCode.
+    // Preserves student's chosen password untouched.
+    const hubMatch = await syncAndLinkStudentWithHubByEmail({
       uid: cred.user.uid,
       email: cleanEmail,
-      displayName: cleanName,
-    }).catch(() => {});
+      studentName: cleanName,
+      manualClassName: input.className?.trim(),
+      updateHqTestUserDoc: true,
+    }).catch(() => null);
+
+    let finalUser = synced.user;
+    if (hubMatch?.matched && hubMatch.classCode) {
+      const preservedManual =
+        finalUser.manualClassName ||
+        (input.className?.trim() && input.className.trim() !== hubMatch.classCode
+          ? input.className.trim()
+          : undefined);
+      finalUser = {
+        ...finalUser,
+        className: hubMatch.classCode,
+        ...(preservedManual ? { manualClassName: preservedManual } : {}),
+        hubClassCode: hubMatch.classCode,
+        hubClassName: hubMatch.className || hubMatch.classCode,
+        hubStudentCode: hubMatch.studentCode,
+        hubSynced: true,
+        hubSyncedAt: new Date().toISOString(),
+        hubProfileDocId: hubMatch.hubDocId,
+      };
+    }
 
     return {
       success: true,
-      user: synced.user,
+      user: finalUser,
       warningMessage: synced.warningMessage,
     };
   } catch (err) {

@@ -37,6 +37,7 @@ import {
   X,
   School,
   Building2,
+  Link2,
 } from 'lucide-react';
 import { StorageService } from '../../services/storage';
 import { APP_CONFIG } from '../../constants/brand';
@@ -59,6 +60,13 @@ import {
   assignLegacyRecordToTeacher,
   reviewExamCityShareByAdmin,
 } from '../../services/workspaceService';
+import {
+  AdminHubStudentDirectoryEntry,
+  fetchAllHubStudentDirectoryForAdmin,
+  HUB_STATUS_ACTIVATED,
+  normalizeHubEmail,
+  syncAndLinkStudentWithHubByEmail,
+} from '../../services/hubService';
 import { SystemEvidenceDashboard } from './SystemEvidenceDashboard';
 import { CityExamRepository } from '../teacher/CityExamRepository';
 
@@ -106,6 +114,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onQuestionCityStatusChanged,
 }) => {
   const [usersList, setUsersList] = useState<User[]>([]);
+  const [hubStudentDir, setHubStudentDir] = useState<Record<string, AdminHubStudentDirectoryEntry>>({});
   const [isLoadingUsers, setIsLoadingUsers] = useState(true);
   const [adminSection, setAdminSection] = useState<AdminSectionTab>('teachers_schools');
   const [filterTab, setFilterTab] = useState<UserFilterTab>(
@@ -154,12 +163,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const loadAdminData = useCallback(async () => {
     setIsLoadingUsers(true);
     try {
-      const [users, audit] = await Promise.all([
+      const [users, audit, hubDir] = await Promise.all([
         fetchAllUsersForAdmin(),
         fetchCloudAuditDataForAdmin(),
+        fetchAllHubStudentDirectoryForAdmin().catch(
+          () => ({} as Record<string, AdminHubStudentDirectoryEntry>)
+        ),
       ]);
       setUsersList(users);
       setCloudAudit(audit);
+      setHubStudentDir(hubDir);
       const firstActiveTeacher = users.find(
         (u) => u.role === 'teacher' && isApprovedAccountStatus(u.status)
       );
@@ -216,11 +229,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase();
+      const hubEntry = hubStudentDir[normalizeHubEmail(u.email)];
       return (
         u.name.toLowerCase().includes(term) ||
         u.email.toLowerCase().includes(term) ||
         (u.school || '').toLowerCase().includes(term) ||
-        (u.className || '').toLowerCase().includes(term)
+        (u.className || '').toLowerCase().includes(term) ||
+        (u.manualClassName || '').toLowerCase().includes(term) ||
+        (u.hubClassCode || '').toLowerCase().includes(term) ||
+        (u.hubStudentCode || '').toLowerCase().includes(term) ||
+        (hubEntry?.classCode || '').toLowerCase().includes(term) ||
+        (hubEntry?.studentCode || '').toLowerCase().includes(term)
       );
     }
     return true;
@@ -242,26 +261,144 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     setBusyUid(targetUid);
     try {
-      await updateUserAccountByAdmin(targetUid, adminUid, {
+      const { hubMatch } = await updateUserAccountByAdmin(targetUid, adminUid, {
         status: nextStatus,
         approval_status: nextApprovalStatus,
       });
+
+      const normalizedEmail = normalizeHubEmail(user.email);
       setUsersList((prev) =>
-        prev.map((item) =>
-          (item.uid || item.id) === targetUid
-            ? { ...item, status: nextStatus, approval_status: nextApprovalStatus }
-            : item
-        )
+        prev.map((item) => {
+          if ((item.uid || item.id) !== targetUid) return item;
+          if (hubMatch?.matched && hubMatch.classCode) {
+            const preservedManual =
+              item.manualClassName ||
+              (item.className && item.className !== hubMatch.classCode ? item.className : undefined);
+            return {
+              ...item,
+              status: nextStatus,
+              approval_status: nextApprovalStatus,
+              className: hubMatch.classCode,
+              ...(preservedManual ? { manualClassName: preservedManual } : {}),
+              hubClassCode: hubMatch.classCode,
+              hubClassName: hubMatch.className || item.hubClassName,
+              hubStudentCode: hubMatch.studentCode || item.hubStudentCode,
+              hubSynced: true,
+              hubSyncedAt: new Date().toISOString(),
+              hubProfileDocId: hubMatch.hubDocId || item.hubProfileDocId,
+            };
+          }
+          return { ...item, status: nextStatus, approval_status: nextApprovalStatus };
+        })
       );
-      const label =
-        nextStatus === 'active'
-          ? 'Đã duyệt / mở khóa tài khoản'
-          : nextStatus === 'locked'
-          ? 'Đã khóa tài khoản'
-          : 'Đã từ chối tài khoản';
-      showStatus(`${label}: ${user.email}`);
+
+      if (hubMatch?.matched && hubMatch.classCode && normalizedEmail) {
+        setHubStudentDir((prev) => ({
+          ...prev,
+          [normalizedEmail]: {
+            email: normalizedEmail,
+            classCode: hubMatch.classCode!,
+            className: hubMatch.className || hubMatch.classCode,
+            studentCode: hubMatch.studentCode || prev[normalizedEmail]?.studentCode,
+            stt: hubMatch.stt ?? prev[normalizedEmail]?.stt,
+            studentName: user.name,
+            hubStatusLabel: HUB_STATUS_ACTIVATED,
+            isActivated: true,
+            uid: targetUid,
+            sourceCollection: hubMatch.sourceCollection || prev[normalizedEmail]?.sourceCollection || 'hub_students',
+            docId: hubMatch.hubDocId || prev[normalizedEmail]?.docId || targetUid,
+          },
+        }));
+      }
+
+      if (hubMatch?.matched && hubMatch.classCode) {
+        const hubTag = hubMatch.studentCode
+          ? `${hubMatch.classCode} · ${hubMatch.studentCode}`
+          : hubMatch.classCode;
+        showStatus(`Đã duyệt & tự động khớp Hub (${hubTag}): ${normalizedEmail}`);
+      } else {
+        const label =
+          nextStatus === 'active'
+            ? 'Đã duyệt / mở khóa tài khoản'
+            : nextStatus === 'locked'
+            ? 'Đã khóa tài khoản'
+            : 'Đã từ chối tài khoản';
+        showStatus(`${label}: ${normalizedEmail}`);
+      }
     } catch (err) {
       showStatus(err instanceof Error ? err.message : 'Cập nhật trạng thái thất bại.', 'error');
+    } finally {
+      setBusyUid(null);
+    }
+  };
+
+  const handleManualHubLink = async (user: User) => {
+    const targetUid = user.uid || user.id;
+    const normalizedEmail = normalizeHubEmail(user.email);
+    if (!normalizedEmail) {
+      showStatus('Tài khoản học sinh chưa có email hợp lệ để đối chiếu Hub.', 'error');
+      return;
+    }
+
+    setBusyUid(targetUid);
+    try {
+      const hubMatch = await syncAndLinkStudentWithHubByEmail({
+        uid: targetUid,
+        email: normalizedEmail,
+        studentName: user.name,
+        manualClassName: user.manualClassName || user.className,
+        allowClassCollectionScan: true,
+        updateHqTestUserDoc: true,
+      });
+
+      if (!hubMatch.matched || !hubMatch.classCode) {
+        showStatus(`Không tìm thấy email ${normalizedEmail} trong danh sách lớp trên Hub.`, 'error');
+        return;
+      }
+
+      setUsersList((prev) =>
+        prev.map((item) => {
+          if ((item.uid || item.id) !== targetUid) return item;
+          const preservedManual =
+            item.manualClassName ||
+            (item.className && item.className !== hubMatch.classCode ? item.className : undefined);
+          return {
+            ...item,
+            className: hubMatch.classCode,
+            ...(preservedManual ? { manualClassName: preservedManual } : {}),
+            hubClassCode: hubMatch.classCode,
+            hubClassName: hubMatch.className || item.hubClassName,
+            hubStudentCode: hubMatch.studentCode || item.hubStudentCode,
+            hubSynced: true,
+            hubSyncedAt: new Date().toISOString(),
+            hubProfileDocId: hubMatch.hubDocId || item.hubProfileDocId,
+          };
+        })
+      );
+
+      setHubStudentDir((prev) => ({
+        ...prev,
+        [normalizedEmail]: {
+          email: normalizedEmail,
+          classCode: hubMatch.classCode!,
+          className: hubMatch.className || hubMatch.classCode,
+          studentCode: hubMatch.studentCode || prev[normalizedEmail]?.studentCode,
+          stt: hubMatch.stt ?? prev[normalizedEmail]?.stt,
+          studentName: user.name,
+          hubStatusLabel: HUB_STATUS_ACTIVATED,
+          isActivated: true,
+          uid: targetUid,
+          sourceCollection: hubMatch.sourceCollection || prev[normalizedEmail]?.sourceCollection || 'hub_students',
+          docId: hubMatch.hubDocId || prev[normalizedEmail]?.docId || targetUid,
+        },
+      }));
+
+      const hubTag = hubMatch.studentCode
+        ? `${hubMatch.classCode} · ${hubMatch.studentCode}`
+        : hubMatch.classCode;
+      showStatus(`Đã liên kết Hub (${hubTag}) & chuyển trạng thái "Đã kích hoạt" cho ${normalizedEmail}`);
+    } catch (err) {
+      showStatus(err instanceof Error ? err.message : 'Khớp dữ liệu Hub thất bại.', 'error');
     } finally {
       setBusyUid(null);
     }
@@ -342,7 +479,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           : editingUser.status === 'pending'
           ? 'pending'
           : 'rejected';
-      await updateUserAccountByAdmin(targetUid, adminUid, {
+      const { hubMatch } = await updateUserAccountByAdmin(targetUid, adminUid, {
         name: editingUser.name,
         role: editingUser.role,
         status: editingUser.status,
@@ -353,15 +490,56 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         className: editingUser.className,
         phone: editingUser.phone,
       });
+      const normalizedEmail = normalizeHubEmail(editingUser.email);
       setUsersList((prev) =>
-        prev.map((u) =>
-          (u.uid || u.id) === targetUid
-            ? { ...editingUser, approval_status: nextApprovalStatus }
-            : u
-        )
+        prev.map((u) => {
+          if ((u.uid || u.id) !== targetUid) return u;
+          if (hubMatch?.matched && hubMatch.classCode) {
+            const preservedManual =
+              editingUser.manualClassName ||
+              (editingUser.className && editingUser.className !== hubMatch.classCode
+                ? editingUser.className
+                : undefined);
+            return {
+              ...editingUser,
+              approval_status: nextApprovalStatus,
+              className: hubMatch.classCode,
+              ...(preservedManual ? { manualClassName: preservedManual } : {}),
+              hubClassCode: hubMatch.classCode,
+              hubClassName: hubMatch.className || editingUser.hubClassName,
+              hubStudentCode: hubMatch.studentCode || editingUser.hubStudentCode,
+              hubSynced: true,
+              hubSyncedAt: new Date().toISOString(),
+              hubProfileDocId: hubMatch.hubDocId || editingUser.hubProfileDocId,
+            };
+          }
+          return { ...editingUser, approval_status: nextApprovalStatus };
+        })
       );
+      if (hubMatch?.matched && hubMatch.classCode && normalizedEmail) {
+        setHubStudentDir((prev) => ({
+          ...prev,
+          [normalizedEmail]: {
+            email: normalizedEmail,
+            classCode: hubMatch.classCode!,
+            className: hubMatch.className || hubMatch.classCode,
+            studentCode: hubMatch.studentCode || prev[normalizedEmail]?.studentCode,
+            stt: hubMatch.stt ?? prev[normalizedEmail]?.stt,
+            studentName: editingUser.name,
+            hubStatusLabel: HUB_STATUS_ACTIVATED,
+            isActivated: true,
+            uid: targetUid,
+            sourceCollection: hubMatch.sourceCollection || prev[normalizedEmail]?.sourceCollection || 'hub_students',
+            docId: hubMatch.hubDocId || prev[normalizedEmail]?.docId || targetUid,
+          },
+        }));
+      }
       setEditingUser(null);
-      showStatus(`Đã lưu thông tin & phân quyền cho ${editingUser.email}`);
+      showStatus(
+        hubMatch?.matched && hubMatch.classCode
+          ? `Đã lưu & đồng bộ Hub (${hubMatch.classCode}${hubMatch.studentCode ? ` · ${hubMatch.studentCode}` : ''}) cho ${normalizedEmail}`
+          : `Đã lưu thông tin & phân quyền cho ${normalizedEmail}`
+      );
     } catch (err) {
       showStatus(err instanceof Error ? err.message : 'Không thể lưu chỉnh sửa tài khoản.', 'error');
     } finally {
@@ -1018,6 +1196,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   const isSelf = uid === adminUid;
                   const isBusy = busyUid === uid;
                   const currentPilotGroup = resolvePilotGroup(u);
+                  const normalizedEmail = normalizeHubEmail(u.email);
+                  const hubEntry = u.role === 'student' ? hubStudentDir[normalizedEmail] : undefined;
+                  const syncedHubClassCode =
+                    u.hubClassCode || (hubEntry?.isActivated ? hubEntry.classCode : undefined);
+                  const syncedHubStudentCode =
+                    u.hubStudentCode || (hubEntry?.isActivated ? hubEntry.studentCode : undefined);
+                  const isHubLinked =
+                    u.role === 'student' &&
+                    Boolean(
+                      (u.hubSynced && u.hubClassCode) ||
+                        (hubEntry?.isActivated && (!hubEntry.uid || hubEntry.uid === uid))
+                    );
+                  const hasPendingHubMatch =
+                    u.role === 'student' && Boolean(hubEntry && (!isHubLinked || !u.hubSynced));
+                  const typedStudentClass =
+                    u.manualClassName ||
+                    (u.className && u.className !== syncedHubClassCode ? u.className : undefined);
+
                   return (
                     <tr key={uid} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3.5 px-5">
@@ -1045,11 +1241,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                       </td>
                       <td className="py-3.5 px-5 text-slate-700">
-                        <p className="font-medium text-xs text-slate-800">
-                          {u.school || u.className || '—'}
-                        </p>
-                        {u.role !== 'student' && u.department && (
-                          <p className="text-[11px] text-slate-500 mt-0.5">{u.department}</p>
+                        {u.role === 'student' ? (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-xs text-slate-800">
+                                {typedStudentClass || u.className || '—'}
+                              </span>
+                              {isHubLinked && syncedHubClassCode && (
+                                <span
+                                  title={`Đã đồng bộ từ HTQ Chemistry Hub (${HUB_STATUS_ACTIVATED})${
+                                    syncedHubStudentCode ? ` · Mã HS: ${syncedHubStudentCode}` : ''
+                                  }`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200/80 text-[11px] font-semibold font-mono"
+                                >
+                                  <Link2 className="w-3 h-3 text-emerald-600 shrink-0" />
+                                  <span>
+                                    Hub: {syncedHubClassCode}
+                                    {syncedHubStudentCode ? ` · ${syncedHubStudentCode}` : ''}
+                                  </span>
+                                </span>
+                              )}
+                              {!isHubLinked && hubEntry && (
+                                <span
+                                  title={`Tìm thấy trong danh sách chờ của Hub (${hubEntry.hubStatusLabel})`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200/80 text-[11px] font-semibold font-mono"
+                                >
+                                  <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                                  <span>
+                                    Chờ khớp Hub: {hubEntry.classCode}
+                                    {hubEntry.studentCode ? ` · ${hubEntry.studentCode}` : ''}
+                                  </span>
+                                </span>
+                              )}
+                            </div>
+                            {isHubLinked &&
+                              typedStudentClass &&
+                              syncedHubClassCode &&
+                              typedStudentClass !== syncedHubClassCode && (
+                                <p className="text-[11px] text-slate-500">
+                                  HS tự nhập: <span className="font-medium">{typedStudentClass}</span>
+                                </p>
+                              )}
+                          </div>
+                        ) : (
+                          <>
+                            <p className="font-medium text-xs text-slate-800">
+                              {u.school || u.className || '—'}
+                            </p>
+                            {u.department && (
+                              <p className="text-[11px] text-slate-500 mt-0.5">{u.department}</p>
+                            )}
+                          </>
                         )}
                       </td>
                       <td className="py-3.5 px-5">
@@ -1094,6 +1336,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </td>
                       <td className="py-3.5 px-5 text-right">
                         <div className="inline-flex items-center gap-1.5">
+                          {hasPendingHubMatch && isApprovedAccountStatus(u.status) && (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleManualHubLink(u)}
+                              title="Khớp mã lớp & kích hoạt bản ghi học sinh trên HTQ Chemistry Hub"
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-800 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>Khớp Hub</span>
+                            </button>
+                          )}
+
                           {u.status === 'pending' && (
                             <>
                               <button

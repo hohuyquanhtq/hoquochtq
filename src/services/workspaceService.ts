@@ -45,9 +45,11 @@ import {
   fetchHubClassesByOwner,
   fetchHubLearningProfilesByClassCodes,
   fetchStudentHubProfilesByUid,
+  HubStudentLinkMatch,
   mapHubProfileToEnrollment,
-  reconcileHubProfilesByEmailOnAuth,
+  normalizeHubEmail,
   sortHubProfilesByStt,
+  syncAndLinkStudentWithHubByEmail,
   syncClassroomToHub,
   deleteClassroomFromHub,
   deleteHubStudentProfile,
@@ -72,6 +74,7 @@ export interface StudentWorkspaceData {
   assignedExams: { exam: Exam; classCode: string; className: string; ownerId: string }[];
   submissions: StudentSubmission[];
   hubProfiles: HubLearningProfile[];
+  hubLinkMatch?: HubStudentLinkMatch;
 }
 
 function safeDocId(raw: string): string {
@@ -906,17 +909,20 @@ export async function fetchStudentWorkspaceFromFirestore(
     };
   }
 
-  if (studentEmail && studentEmail.trim()) {
-    await reconcileHubProfilesByEmailOnAuth({
+  const normalizedEmail = normalizeHubEmail(studentEmail);
+  let hubLinkMatch: HubStudentLinkMatch | undefined;
+  if (normalizedEmail) {
+    hubLinkMatch = await syncAndLinkStudentWithHubByEmail({
       uid,
-      email: studentEmail,
-    }).catch(() => {});
+      email: normalizedEmail,
+      updateHqTestUserDoc: true,
+    }).catch(() => undefined);
   }
 
   const [enSnap, subSnap, hubProfiles] = await Promise.all([
     getDocs(query(collection(db, 'classEnrollments'), where('studentId', '==', uid))),
     getDocs(query(collection(db, 'submissions'), where('studentId', '==', uid))),
-    fetchStudentHubProfilesByUid(uid, studentEmail).catch(() => [] as HubLearningProfile[]),
+    fetchStudentHubProfilesByUid(uid, normalizedEmail).catch(() => [] as HubLearningProfile[]),
   ]);
 
   const localEnrollments = enSnap.docs.map((d) => ({
@@ -1078,6 +1084,7 @@ export async function fetchStudentWorkspaceFromFirestore(
     assignedExams,
     submissions,
     hubProfiles,
+    hubLinkMatch,
   };
 }
 
@@ -1116,7 +1123,7 @@ export async function fetchAllUsersForAdmin(): Promise<User[]> {
         id: String(raw.uid || d.id),
         uid: String(raw.uid || d.id),
         name: String(raw.name || ''),
-        email: String(raw.email || ''),
+        email: normalizeHubEmail(String(raw.email || '')),
         role,
         status,
         approval_status,
@@ -1125,6 +1132,13 @@ export async function fetchAllUsersForAdmin(): Promise<User[]> {
         phone: typeof raw.phone === 'string' ? raw.phone : undefined,
         school: typeof raw.school === 'string' ? raw.school : undefined,
         className: typeof raw.className === 'string' ? raw.className : undefined,
+        manualClassName: typeof raw.manualClassName === 'string' ? raw.manualClassName : undefined,
+        hubClassCode: typeof raw.hubClassCode === 'string' ? raw.hubClassCode : undefined,
+        hubClassName: typeof raw.hubClassName === 'string' ? raw.hubClassName : undefined,
+        hubStudentCode: typeof raw.hubStudentCode === 'string' ? raw.hubStudentCode : undefined,
+        hubSynced: raw.hubSynced === true,
+        hubSyncedAt: typeof raw.hubSyncedAt === 'string' ? raw.hubSyncedAt : undefined,
+        hubProfileDocId: typeof raw.hubProfileDocId === 'string' ? raw.hubProfileDocId : undefined,
         approvedBy: typeof raw.approvedBy === 'string' ? raw.approvedBy : undefined,
         approvedAt: typeof raw.approvedAt === 'string' ? raw.approvedAt : undefined,
         createdAt: String(raw.createdAt || ''),
@@ -1148,7 +1162,7 @@ export async function updateUserAccountByAdmin(
     className?: string;
     phone?: string;
   }
-): Promise<void> {
+): Promise<{ hubMatch?: HubStudentLinkMatch }> {
   if (firebaseInitError || !auth.currentUser) {
     throw new Error('Firebase chưa sẵn sàng.');
   }
@@ -1187,7 +1201,9 @@ export async function updateUserAccountByAdmin(
 
   await updateDoc(doc(db, 'users', targetUid), payload);
 
-  // Best-effort synchronization with `teachers/{targetUid}` so HTQ Chemistry Hub & HQTest stay aligned
+  let hubMatch: HubStudentLinkMatch | undefined;
+
+  // Best-effort synchronization with `teachers/{targetUid}` & Hub student roster on approval
   try {
     const teacherRef = doc(db, 'teachers', targetUid);
     const [teacherSnap, userSnap] = await Promise.all([
@@ -1196,6 +1212,10 @@ export async function updateUserAccountByAdmin(
     ]);
     const userData = userSnap?.exists() ? (userSnap.data() as Record<string, unknown>) : null;
     const effectiveRole = (updates.role || userData?.role) as UserRole | undefined;
+    const normalizedEmail = normalizeHubEmail(
+      typeof userData?.email === 'string' ? userData.email : ''
+    );
+
     if (
       effectiveRole === 'teacher' ||
       effectiveRole === 'admin' ||
@@ -1221,40 +1241,58 @@ export async function updateUserAccountByAdmin(
             serverUpdatedAt: serverTimestamp(),
           })
         );
-      } else if (userData && typeof userData.email === 'string' && userData.email.trim()) {
+      } else if (normalizedEmail) {
         await setDoc(
           teacherRef,
           stripUndefinedDeep({
             uid: targetUid,
-            email: userData.email.trim().toLowerCase(),
-            name: String(updates.name ?? userData.name ?? '').trim().slice(0, 150) || undefined,
+            email: normalizedEmail,
+            name: String(updates.name ?? userData?.name ?? '').trim().slice(0, 150) || undefined,
             role: teacherRole,
-            status: (resolvedStatus || (userData.status as AccountStatus) || 'active'),
+            status: resolvedStatus || (userData?.status as AccountStatus) || 'active',
             ...(resolvedApproval ? { approval_status: resolvedApproval } : {}),
-            ...(updates.pilot_group || userData.pilot_group
-              ? { pilot_group: updates.pilot_group || userData.pilot_group }
+            ...(updates.pilot_group || userData?.pilot_group
+              ? { pilot_group: updates.pilot_group || userData?.pilot_group }
               : {}),
-            ...(updates.school ?? userData.school
-              ? { school: String(updates.school ?? userData.school).trim().slice(0, 200) }
+            ...(updates.school ?? userData?.school
+              ? { school: String(updates.school ?? userData?.school).trim().slice(0, 200) }
               : {}),
-            ...(updates.department ?? userData.department
-              ? { department: String(updates.department ?? userData.department).trim().slice(0, 150) }
+            ...(updates.department ?? userData?.department
+              ? { department: String(updates.department ?? userData?.department).trim().slice(0, 150) }
               : {}),
-            ...(updates.phone ?? userData.phone
-              ? { phone: String(updates.phone ?? userData.phone).trim().slice(0, 32) }
+            ...(updates.phone ?? userData?.phone
+              ? { phone: String(updates.phone ?? userData?.phone).trim().slice(0, 32) }
               : {}),
             ...(isApproving ? { approvedBy: adminUid, approvedAt: nowIso } : {}),
-            createdAt: String(userData.createdAt || nowIso),
+            createdAt: String(userData?.createdAt || nowIso),
             updatedAt: nowIso,
             serverCreatedAt: serverTimestamp(),
             serverUpdatedAt: serverTimestamp(),
           })
         );
       }
+    } else if (isApproving && effectiveRole === 'student' && normalizedEmail) {
+      // When Admin approves/activates a student account, automatically match their normalized email
+      // against Hub rosters (hub_students / hub_learning_profiles / hub_classes), activate Hub status
+      // to "Đã kích hoạt" with HQTest uid, and assign canonical Hub classCode/studentCode without
+      // ever altering the student's registered password.
+      hubMatch = await syncAndLinkStudentWithHubByEmail({
+        uid: targetUid,
+        email: normalizedEmail,
+        studentName: String(updates.name ?? userData?.name ?? '').trim() || undefined,
+        manualClassName:
+          (typeof userData?.manualClassName === 'string' && userData.manualClassName.trim()) ||
+          (updates.className !== undefined ? updates.className.trim() : undefined) ||
+          (typeof userData?.className === 'string' ? userData.className.trim() : undefined),
+        allowClassCollectionScan: true,
+        updateHqTestUserDoc: true,
+      }).catch(() => undefined);
     }
   } catch (err) {
-    console.warn('[HQTest Workspace] Could not mirror user update to teachers/{uid}:', err);
+    console.warn('[HQTest Workspace] Could not mirror user update to teachers/{uid} or dbHub:', err);
   }
+
+  return { hubMatch };
 }
 
 // ============================================================================

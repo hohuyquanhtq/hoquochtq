@@ -35,6 +35,36 @@ import type { ParsedRosterRow } from './classRosterExcelService';
 
 export const HUB_CLASSES_COLLECTION = 'hub_classes';
 export const HUB_LEARNING_PROFILES_COLLECTION = 'hub_learning_profiles';
+export const HUB_STUDENTS_COLLECTION = 'hub_students';
+
+export const HUB_STATUS_ACTIVATED = 'Đã kích hoạt';
+export const HUB_STATUS_PENDING = 'Chờ học sinh đăng ký';
+
+export interface HubStudentLinkMatch {
+  matched: boolean;
+  classCode?: string;
+  className?: string;
+  studentCode?: string;
+  stt?: number;
+  hubDocId?: string;
+  sourceCollection?: 'hub_students' | 'hub_learning_profiles' | 'hub_classes';
+  activatedHubDocs: number;
+  previouslyPending: boolean;
+}
+
+export interface AdminHubStudentDirectoryEntry {
+  email: string;
+  classCode: string;
+  className?: string;
+  studentCode?: string;
+  stt?: number;
+  studentName?: string;
+  hubStatusLabel: string;
+  isActivated: boolean;
+  uid?: string;
+  sourceCollection: 'hub_students' | 'hub_learning_profiles' | 'hub_classes';
+  docId: string;
+}
 
 export interface HubSyncOutcome {
   synced: boolean;
@@ -301,12 +331,24 @@ function mapDocToHubLearningProfile(docId: string, raw: Record<string, unknown>)
       : 0;
   const playgroundScore = Number(Math.max(storedPlaygroundScore, playgroundScoreFromTests).toFixed(2));
 
-  const explicitStatus =
-    raw.syncStatus === 'synced' || raw.status === 'synced'
-      ? 'synced'
-      : raw.syncStatus === 'pending_registration' || raw.status === 'pending_registration'
-      ? 'pending_registration'
-      : undefined;
+  const rawStatusStr = typeof raw.status === 'string' ? raw.status.trim() : '';
+  const rawHubLabel = typeof raw.hubStatusLabel === 'string' ? raw.hubStatusLabel.trim() : '';
+  const isActivatedStatus =
+    raw.syncStatus === 'synced' ||
+    rawStatusStr === 'synced' ||
+    rawStatusStr === HUB_STATUS_ACTIVATED ||
+    rawHubLabel === HUB_STATUS_ACTIVATED ||
+    raw.activationStatus === 'activated' ||
+    raw.isActivated === true;
+
+  const explicitStatus: HubAccountSyncStatus | undefined = isActivatedStatus
+    ? 'synced'
+    : raw.syncStatus === 'pending_registration' ||
+      rawStatusStr === 'pending_registration' ||
+      rawStatusStr === HUB_STATUS_PENDING ||
+      rawHubLabel === HUB_STATUS_PENDING
+    ? 'pending_registration'
+    : undefined;
   const syncStatus: HubAccountSyncStatus = studentUid
     ? 'synced'
     : explicitStatus || 'pending_registration';
@@ -337,12 +379,20 @@ function mapDocToHubLearningProfile(docId: string, raw: Record<string, unknown>)
     stt,
     studentCode,
     studentUid,
+    uid: typeof raw.uid === 'string' && raw.uid.trim() ? raw.uid.trim() : studentUid,
+    hqtestUid: typeof raw.hqtestUid === 'string' && raw.hqtestUid.trim() ? raw.hqtestUid.trim() : undefined,
     studentId: studentUid || docId,
     studentName: resolvedName,
     fullName: resolvedName,
     studentEmail,
     status: syncStatus,
     syncStatus,
+    hubStatusLabel:
+      rawHubLabel || (syncStatus === 'synced' ? HUB_STATUS_ACTIVATED : HUB_STATUS_PENDING),
+    activatedAt:
+      typeof raw.activatedAt === 'string' && raw.activatedAt.trim()
+        ? raw.activatedAt.trim()
+        : undefined,
     ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : undefined,
     teacherId: typeof raw.teacherId === 'string' ? raw.teacherId : undefined,
     xp: typeof raw.xp === 'number' && Number.isFinite(raw.xp) ? raw.xp : Number(raw.xp || 0) || 0,
@@ -373,7 +423,10 @@ export function mapHubProfileToEnrollment(
 
   const syncStatus: HubAccountSyncStatus = profile.studentUid
     ? 'synced'
-    : profile.syncStatus || profile.status || 'pending_registration';
+    : profile.syncStatus ||
+      (profile.status === 'synced' || profile.status === HUB_STATUS_ACTIVATED
+        ? 'synced'
+        : 'pending_registration');
 
   return {
     id: canonicalDocId,
@@ -1052,6 +1105,17 @@ export async function fetchStudentHubProfilesByUid(
         })
         .catch(() => {})
     );
+    queries.push(
+      getDocs(query(profilesCol, where('email', '==', normalizedEmail)))
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            if (!found.has(d.id)) {
+              found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
+            }
+          });
+        })
+        .catch(() => {})
+    );
   }
 
   if (studentUid) {
@@ -1131,7 +1195,10 @@ export async function reconcileHubProfilesByEmailOnAuth(params: {
     const needsClaim =
       !primary.studentUid ||
       primary.studentUid !== params.uid ||
+      primary.uid !== params.uid ||
+      primary.hqtestUid !== params.uid ||
       primary.syncStatus !== 'synced' ||
+      primary.hubStatusLabel !== HUB_STATUS_ACTIVATED ||
       normalizeHubEmail(primary.studentEmail) !== normalizedEmail;
     const needsMerge = others.length > 0;
 
@@ -1160,15 +1227,20 @@ export async function reconcileHubProfilesByEmailOnAuth(params: {
       );
 
       const ref = doc(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION, primary.id);
+      const resolvedActivatedAt = primary.activatedAt || nowIso;
       try {
         await updateDoc(
           ref,
           stripUndefinedDeep({
+            uid: params.uid,
             studentUid: params.uid,
+            hqtestUid: params.uid,
             studentId: params.uid,
             studentEmail: normalizedEmail,
             status: 'synced' as HubAccountSyncStatus,
             syncStatus: 'synced' as HubAccountSyncStatus,
+            hubStatusLabel: HUB_STATUS_ACTIVATED,
+            activatedAt: resolvedActivatedAt,
             xp: mergedXp,
             playgroundCount: mergedPlaygroundCount,
             playgroundScore: mergedPlaygroundScore,
@@ -1184,11 +1256,15 @@ export async function reconcileHubProfilesByEmailOnAuth(params: {
         if (needsMerge) mergedCount += 1;
         reconciled.push({
           ...primary,
+          uid: params.uid,
           studentUid: params.uid,
+          hqtestUid: params.uid,
           studentId: params.uid,
           studentEmail: normalizedEmail,
           status: 'synced',
           syncStatus: 'synced',
+          hubStatusLabel: HUB_STATUS_ACTIVATED,
+          activatedAt: resolvedActivatedAt,
           xp: mergedXp,
           playgroundCount: mergedPlaygroundCount,
           playgroundScore: mergedPlaygroundScore,
@@ -1211,6 +1287,540 @@ export async function reconcileHubProfilesByEmailOnAuth(params: {
     mergedCount,
     profiles: sortHubProfilesByStt(reconciled),
   };
+}
+
+function isHubRecordPending(raw: Record<string, unknown>): boolean {
+  const uidVal =
+    (typeof raw.uid === 'string' && raw.uid.trim()) ||
+    (typeof raw.studentUid === 'string' && raw.studentUid.trim()) ||
+    (typeof raw.hqtestUid === 'string' && raw.hqtestUid.trim());
+  const statusStr = typeof raw.status === 'string' ? raw.status.trim() : '';
+  const hubLabel = typeof raw.hubStatusLabel === 'string' ? raw.hubStatusLabel.trim() : '';
+  const syncStatus = typeof raw.syncStatus === 'string' ? raw.syncStatus.trim() : '';
+  const isActivated =
+    raw.isActivated === true ||
+    raw.activationStatus === 'activated' ||
+    statusStr === HUB_STATUS_ACTIVATED ||
+    hubLabel === HUB_STATUS_ACTIVATED ||
+    (syncStatus === 'synced' && Boolean(uidVal));
+  return !isActivated;
+}
+
+function extractCanonicalStudentCode(
+  raw: Record<string, unknown>,
+  classCode: string,
+  stt: number,
+  fallbackDocId?: string
+): string | undefined {
+  const explicit =
+    (typeof raw.studentCode === 'string' && raw.studentCode.trim()) ||
+    (typeof raw.student_code === 'string' && raw.student_code.trim()) ||
+    (typeof raw.maHocSinh === 'string' && raw.maHocSinh.trim()) ||
+    (typeof raw.code === 'string' && raw.code.trim());
+  if (explicit) return explicit.toUpperCase().slice(0, 64);
+  if (classCode && stt > 0) {
+    return `${classCode}_${String(stt).padStart(2, '0')}`;
+  }
+  if (fallbackDocId && /^[A-Z0-9-]+_\d+$/i.test(fallbackDocId)) {
+    return fallbackDocId.toUpperCase().slice(0, 64);
+  }
+  return undefined;
+}
+
+/**
+ * Automatically links an HQTest student account with pre-created class rosters on HTQ Chemistry Hub
+ * (`hub_students`, `hub_learning_profiles`, and embedded `students` in `hub_classes` on `dbHub`)
+ * using normalized Email (`email.trim().toLowerCase()`).
+ *
+ * Guarantees:
+ * - Updates matching Hub records from "Chờ học sinh đăng ký" to "Đã kích hoạt" with HQTest `uid`.
+ * - Assigns canonical Hub `classCode` (e.g., 11HK24) & `studentCode` (e.g., 11HK24_06) to HQTest `users/{uid}`,
+ *   preserving any free-text class typed by the student inside `manualClassName`.
+ * - NEVER resets, generates, or modifies student passwords.
+ */
+export async function syncAndLinkStudentWithHubByEmail(params: {
+  uid: string;
+  email: string;
+  studentName?: string;
+  manualClassName?: string;
+  allowClassCollectionScan?: boolean;
+  updateHqTestUserDoc?: boolean;
+}): Promise<HubStudentLinkMatch> {
+  const normalizedEmail = normalizeHubEmail(params.email);
+  if (hubInitError || !params.uid || !normalizedEmail) {
+    return { matched: false, activatedHubDocs: 0, previouslyPending: false };
+  }
+
+  const activeHubDb = getActiveHubDb();
+  const nowIso = new Date().toISOString();
+  let activatedHubDocs = 0;
+  let previouslyPending = false;
+
+  let primaryClassCode: string | undefined;
+  let primaryClassName: string | undefined;
+  let primaryStudentCode: string | undefined;
+  let primaryStt: number | undefined;
+  let primaryHubDocId: string | undefined;
+  let primarySource: HubStudentLinkMatch['sourceCollection'];
+
+  // 1. Search `hub_students` on dbHub by normalized `email` and `studentEmail`
+  try {
+    const hubStudentsCol = collection(activeHubDb, HUB_STUDENTS_COLLECTION);
+    const [byEmailSnap, byStudentEmailSnap] = await Promise.all([
+      getDocs(query(hubStudentsCol, where('email', '==', normalizedEmail))).catch(() => null),
+      getDocs(query(hubStudentsCol, where('studentEmail', '==', normalizedEmail))).catch(() => null),
+    ]);
+
+    const matchedStudentDocs = new Map<string, Record<string, unknown>>();
+    byEmailSnap?.docs.forEach((d) => matchedStudentDocs.set(d.id, d.data() as Record<string, unknown>));
+    byStudentEmailSnap?.docs.forEach((d) => {
+      if (!matchedStudentDocs.has(d.id)) {
+        matchedStudentDocs.set(d.id, d.data() as Record<string, unknown>);
+      }
+    });
+
+    for (const [docId, raw] of matchedStudentDocs.entries()) {
+      const inferredClassFromId = docId.includes('_') ? docId.slice(0, docId.lastIndexOf('_')) : '';
+      const classCode = normalizeHubClassCode(
+        String(raw.classCode || raw.class_code || raw.classId || inferredClassFromId)
+      );
+      const stt = parseSttNumber(raw.stt ?? raw.order ?? raw.studentOrder, docId);
+      const studentCode = extractCanonicalStudentCode(raw, classCode, stt, docId);
+      const className =
+        typeof raw.className === 'string' && raw.className.trim()
+          ? raw.className.trim()
+          : classCode || undefined;
+
+      if (isHubRecordPending(raw)) {
+        previouslyPending = true;
+      }
+
+      const needsUpdate =
+        isHubRecordPending(raw) ||
+        raw.uid !== params.uid ||
+        raw.studentUid !== params.uid ||
+        raw.hqtestUid !== params.uid ||
+        raw.status !== HUB_STATUS_ACTIVATED ||
+        normalizeHubEmail(String(raw.email || raw.studentEmail || '')) !== normalizedEmail;
+
+      if (needsUpdate) {
+        try {
+          await updateDoc(
+            doc(activeHubDb, HUB_STUDENTS_COLLECTION, docId),
+            stripUndefinedDeep({
+              uid: params.uid,
+              studentUid: params.uid,
+              hqtestUid: params.uid,
+              email: normalizedEmail,
+              studentEmail: normalizedEmail,
+              status: HUB_STATUS_ACTIVATED,
+              syncStatus: 'synced' as HubAccountSyncStatus,
+              activationStatus: 'activated',
+              isActivated: true,
+              hubStatusLabel: HUB_STATUS_ACTIVATED,
+              activatedAt:
+                typeof raw.activatedAt === 'string' && raw.activatedAt.trim()
+                  ? raw.activatedAt.trim()
+                  : nowIso,
+              updatedAt: nowIso,
+              serverUpdatedAt: serverTimestamp(),
+            })
+          );
+          activatedHubDocs += 1;
+        } catch (err) {
+          logHubFirestoreWarning(err, OperationType.UPDATE, `${HUB_STUDENTS_COLLECTION}/${docId}`);
+        }
+      }
+
+      if (!primaryClassCode && classCode) {
+        primaryClassCode = classCode;
+        primaryClassName = className;
+        primaryStudentCode = studentCode;
+        primaryStt = stt > 0 ? stt : undefined;
+        primaryHubDocId = docId;
+        primarySource = 'hub_students';
+      }
+    }
+  } catch {
+    // hub_students may not exist or be restricted; proceed to hub_learning_profiles & hub_classes
+  }
+
+  // 2. Reconcile `hub_learning_profiles` on dbHub by normalized email
+  const preExistingProfiles = await fetchStudentHubProfilesByUid(params.uid, normalizedEmail).catch(
+    () => [] as HubLearningProfile[]
+  );
+  if (
+    preExistingProfiles.some(
+      (p) => !p.studentUid || p.syncStatus !== 'synced' || p.hubStatusLabel !== HUB_STATUS_ACTIVATED
+    )
+  ) {
+    previouslyPending = true;
+  }
+
+  const reconciledRes = await reconcileHubProfilesByEmailOnAuth({
+    uid: params.uid,
+    email: normalizedEmail,
+    displayName: params.studentName,
+  }).catch(() => ({ claimedCount: 0, mergedCount: 0, profiles: [] as HubLearningProfile[] }));
+
+  activatedHubDocs += reconciledRes.claimedCount;
+  const primaryProfile =
+    reconciledRes.profiles.find((p) => p.classCode) || reconciledRes.profiles[0];
+
+  if (primaryProfile) {
+    const profileClassCode = normalizeHubClassCode(primaryProfile.classCode);
+    const profileStudentCode =
+      primaryProfile.studentCode ||
+      (profileClassCode && primaryProfile.stt > 0
+        ? `${profileClassCode}_${String(primaryProfile.stt).padStart(2, '0')}`
+        : undefined);
+
+    if (!primaryClassCode && profileClassCode) {
+      primaryClassCode = profileClassCode;
+      primaryClassName = primaryProfile.className || profileClassCode;
+      primaryStudentCode = profileStudentCode;
+      primaryStt = primaryProfile.stt > 0 ? primaryProfile.stt : undefined;
+      primaryHubDocId = primaryProfile.id;
+      primarySource = 'hub_learning_profiles';
+    } else if (!primaryStudentCode && profileStudentCode) {
+      primaryStudentCode = profileStudentCode;
+      if (!primaryStt && primaryProfile.stt > 0) primaryStt = primaryProfile.stt;
+    }
+  }
+
+  // 3. Enrich className & activate embedded `students` array inside `hub_classes`
+  const activateEmbeddedStudentsInClassDoc = async (
+    classDocId: string,
+    rawClass: Record<string, unknown>
+  ): Promise<boolean> => {
+    const docClassCode = normalizeHubClassCode(
+      String(rawClass.classCode || rawClass.code || classDocId)
+    );
+    const docClassName =
+      typeof rawClass.className === 'string' && rawClass.className.trim()
+        ? rawClass.className.trim()
+        : typeof rawClass.name === 'string' && rawClass.name.trim()
+        ? rawClass.name.trim()
+        : docClassCode;
+
+    if (primaryClassCode && docClassCode === primaryClassCode && docClassName) {
+      primaryClassName = docClassName;
+    }
+
+    if (!Array.isArray(rawClass.students) || rawClass.students.length === 0) {
+      return false;
+    }
+
+    let matchedInArray = false;
+    let needsArrayWrite = false;
+    const updatedStudents = rawClass.students.map((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const stObj = entry as Record<string, unknown>;
+      const entryEmail = normalizeHubEmail(String(stObj.email || stObj.studentEmail || ''));
+      if (entryEmail !== normalizedEmail) return entry;
+
+      matchedInArray = true;
+      const stt = parseSttNumber(stObj.stt ?? stObj.order ?? idx + 1);
+      const studentCode = extractCanonicalStudentCode(stObj, docClassCode, stt);
+
+      if (isHubRecordPending(stObj)) {
+        previouslyPending = true;
+      }
+
+      if (
+        isHubRecordPending(stObj) ||
+        stObj.uid !== params.uid ||
+        stObj.studentUid !== params.uid ||
+        stObj.hqtestUid !== params.uid ||
+        stObj.status !== HUB_STATUS_ACTIVATED
+      ) {
+        needsArrayWrite = true;
+      }
+
+      if (!primaryClassCode && docClassCode) {
+        primaryClassCode = docClassCode;
+        primaryClassName = docClassName;
+        primaryStudentCode = studentCode;
+        primaryStt = stt > 0 ? stt : undefined;
+        primaryHubDocId = `${classDocId}:${studentCode || stt || idx + 1}`;
+        primarySource = 'hub_classes';
+      } else if (!primaryStudentCode && studentCode) {
+        primaryStudentCode = studentCode;
+      }
+
+      return stripUndefinedDeep({
+        ...stObj,
+        uid: params.uid,
+        studentUid: params.uid,
+        hqtestUid: params.uid,
+        email: normalizedEmail,
+        studentEmail: normalizedEmail,
+        status: HUB_STATUS_ACTIVATED,
+        syncStatus: 'synced' as HubAccountSyncStatus,
+        activationStatus: 'activated',
+        isActivated: true,
+        hubStatusLabel: HUB_STATUS_ACTIVATED,
+        activatedAt:
+          typeof stObj.activatedAt === 'string' && stObj.activatedAt.trim()
+            ? stObj.activatedAt.trim()
+            : nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    if (matchedInArray && needsArrayWrite) {
+      try {
+        await updateDoc(doc(activeHubDb, HUB_CLASSES_COLLECTION, classDocId), {
+          students: updatedStudents,
+          updatedAt: nowIso,
+          serverUpdatedAt: serverTimestamp(),
+        });
+        activatedHubDocs += 1;
+      } catch (err) {
+        logHubFirestoreWarning(err, OperationType.UPDATE, `${HUB_CLASSES_COLLECTION}/${classDocId}`);
+      }
+    }
+
+    return matchedInArray;
+  };
+
+  if (primaryClassCode) {
+    try {
+      const clsSnap = await getDoc(doc(activeHubDb, HUB_CLASSES_COLLECTION, primaryClassCode));
+      if (clsSnap.exists()) {
+        await activateEmbeddedStudentsInClassDoc(
+          clsSnap.id,
+          clsSnap.data() as Record<string, unknown>
+        );
+      }
+    } catch {
+      // Optional enrichment; safe to ignore if class doc ID differs or rules disallow direct get
+    }
+  }
+
+  if (params.allowClassCollectionScan && (!primaryClassCode || !primaryStudentCode)) {
+    try {
+      const allClassesSnap = await getDocs(collection(activeHubDb, HUB_CLASSES_COLLECTION));
+      for (const clsDoc of allClassesSnap.docs) {
+        await activateEmbeddedStudentsInClassDoc(
+          clsDoc.id,
+          clsDoc.data() as Record<string, unknown>
+        );
+      }
+    } catch {
+      // Non-admin callers may not list all hub_classes; safely ignored
+    }
+  }
+
+  if (!primaryClassCode) {
+    return {
+      matched: false,
+      activatedHubDocs,
+      previouslyPending,
+    };
+  }
+
+  // 4. Sync canonical Hub classCode & studentCode onto HQTest `users/{uid}` (NEVER touches passwords!)
+  if (params.updateHqTestUserDoc !== false) {
+    try {
+      const userRef = doc(db, 'users', params.uid);
+      const userSnap = await getDoc(userRef).catch(() => null);
+      const existingUser = userSnap?.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+
+      const existingManual =
+        typeof existingUser?.manualClassName === 'string' && existingUser.manualClassName.trim()
+          ? existingUser.manualClassName.trim()
+          : undefined;
+      const existingClassName =
+        typeof existingUser?.className === 'string' && existingUser.className.trim()
+          ? existingUser.className.trim()
+          : undefined;
+      const candidateManual =
+        existingManual ||
+        (params.manualClassName && params.manualClassName.trim() !== primaryClassCode
+          ? params.manualClassName.trim()
+          : undefined) ||
+        (existingClassName && existingClassName !== primaryClassCode ? existingClassName : undefined);
+
+      await updateDoc(
+        userRef,
+        stripUndefinedDeep({
+          className: primaryClassCode.slice(0, 80),
+          ...(candidateManual ? { manualClassName: candidateManual.slice(0, 80) } : {}),
+          hubClassCode: primaryClassCode.slice(0, 64),
+          ...(primaryClassName ? { hubClassName: primaryClassName.slice(0, 120) } : {}),
+          ...(primaryStudentCode ? { hubStudentCode: primaryStudentCode.slice(0, 64) } : {}),
+          hubSynced: true,
+          hubSyncedAt: nowIso,
+          ...(primaryHubDocId ? { hubProfileDocId: primaryHubDocId.slice(0, 128) } : {}),
+          updatedAt: nowIso,
+          serverUpdatedAt: serverTimestamp(),
+        })
+      );
+    } catch (err) {
+      console.warn('[HQTest Hub Sync] Could not update users/{uid} with Hub class metadata:', err);
+    }
+  }
+
+  return {
+    matched: true,
+    classCode: primaryClassCode,
+    className: primaryClassName || primaryClassCode,
+    studentCode: primaryStudentCode,
+    stt: primaryStt,
+    hubDocId: primaryHubDocId,
+    sourceCollection: primarySource,
+    activatedHubDocs,
+    previouslyPending,
+  };
+}
+
+/**
+ * Loads a unified directory of Hub roster students indexed by normalized email
+ * across `hub_students`, `hub_learning_profiles`, and embedded `hub_classes.students`
+ * so HQTest AdminDashboard can display Hub class/student ID badges next to each student.
+ */
+export async function fetchAllHubStudentDirectoryForAdmin(): Promise<
+  Record<string, AdminHubStudentDirectoryEntry>
+> {
+  if (hubInitError) return {};
+  const activeHubDb = getActiveHubDb();
+  const directory: Record<string, AdminHubStudentDirectoryEntry> = {};
+
+  const upsertEntry = (entry: AdminHubStudentDirectoryEntry) => {
+    const email = normalizeHubEmail(entry.email);
+    if (!email || !entry.classCode) return;
+    const existing = directory[email];
+    if (!existing) {
+      directory[email] = { ...entry, email };
+      return;
+    }
+    // Prefer activated record or record with explicit studentCode
+    const shouldReplace =
+      (!existing.isActivated && entry.isActivated) ||
+      (existing.isActivated === entry.isActivated && !existing.studentCode && Boolean(entry.studentCode));
+    if (shouldReplace) {
+      directory[email] = {
+        ...existing,
+        ...entry,
+        email,
+        className: entry.className || existing.className,
+        studentCode: entry.studentCode || existing.studentCode,
+      };
+    } else if (!existing.studentCode && entry.studentCode) {
+      directory[email] = {
+        ...existing,
+        studentCode: entry.studentCode,
+        className: existing.className || entry.className,
+      };
+    }
+  };
+
+  const [studentsSnap, profilesSnap, classesSnap] = await Promise.all([
+    getDocs(collection(activeHubDb, HUB_STUDENTS_COLLECTION)).catch(() => null),
+    getDocs(collection(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION)).catch(() => null),
+    getDocs(collection(activeHubDb, HUB_CLASSES_COLLECTION)).catch(() => null),
+  ]);
+
+  const classNameMap = new Map<string, string>();
+  classesSnap?.docs.forEach((d) => {
+    const raw = d.data() as Record<string, unknown>;
+    const classCode = normalizeHubClassCode(String(raw.classCode || raw.code || d.id));
+    const className = String(raw.className || raw.name || classCode);
+    if (classCode) classNameMap.set(classCode, className);
+  });
+
+  studentsSnap?.docs.forEach((d) => {
+    const raw = d.data() as Record<string, unknown>;
+    const email = normalizeHubEmail(String(raw.email || raw.studentEmail || ''));
+    if (!email) return;
+    const inferredClass = d.id.includes('_') ? d.id.slice(0, d.id.lastIndexOf('_')) : '';
+    const classCode = normalizeHubClassCode(
+      String(raw.classCode || raw.class_code || raw.classId || inferredClass)
+    );
+    const stt = parseSttNumber(raw.stt ?? raw.order ?? raw.studentOrder, d.id);
+    const studentCode = extractCanonicalStudentCode(raw, classCode, stt, d.id);
+    const isActivated = !isHubRecordPending(raw);
+    const uid =
+      (typeof raw.uid === 'string' && raw.uid.trim()) ||
+      (typeof raw.studentUid === 'string' && raw.studentUid.trim()) ||
+      (typeof raw.hqtestUid === 'string' && raw.hqtestUid.trim()) ||
+      undefined;
+
+    upsertEntry({
+      email,
+      classCode,
+      className:
+        (typeof raw.className === 'string' && raw.className.trim()) ||
+        classNameMap.get(classCode) ||
+        classCode,
+      studentCode,
+      stt: stt > 0 ? stt : undefined,
+      studentName: String(raw.studentName || raw.fullName || raw.name || ''),
+      hubStatusLabel: isActivated ? HUB_STATUS_ACTIVATED : HUB_STATUS_PENDING,
+      isActivated,
+      uid,
+      sourceCollection: 'hub_students',
+      docId: d.id,
+    });
+  });
+
+  profilesSnap?.docs.forEach((d) => {
+    const mapped = mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>);
+    const email = normalizeHubEmail(mapped.studentEmail);
+    if (!email || !mapped.classCode) return;
+    const isActivated = Boolean(mapped.studentUid) || mapped.syncStatus === 'synced';
+    upsertEntry({
+      email,
+      classCode: mapped.classCode,
+      className: mapped.className || classNameMap.get(mapped.classCode) || mapped.classCode,
+      studentCode: mapped.studentCode,
+      stt: mapped.stt > 0 ? mapped.stt : undefined,
+      studentName: mapped.studentName,
+      hubStatusLabel: isActivated ? HUB_STATUS_ACTIVATED : HUB_STATUS_PENDING,
+      isActivated,
+      uid: mapped.studentUid || mapped.uid || mapped.hqtestUid,
+      sourceCollection: 'hub_learning_profiles',
+      docId: d.id,
+    });
+  });
+
+  classesSnap?.docs.forEach((d) => {
+    const raw = d.data() as Record<string, unknown>;
+    if (!Array.isArray(raw.students)) return;
+    const classCode = normalizeHubClassCode(String(raw.classCode || raw.code || d.id));
+    const className = String(raw.className || raw.name || classCode);
+    raw.students.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return;
+      const stObj = entry as Record<string, unknown>;
+      const email = normalizeHubEmail(String(stObj.email || stObj.studentEmail || ''));
+      if (!email) return;
+      const stt = parseSttNumber(stObj.stt ?? stObj.order ?? idx + 1);
+      const studentCode = extractCanonicalStudentCode(stObj, classCode, stt);
+      const isActivated = !isHubRecordPending(stObj);
+      const uid =
+        (typeof stObj.uid === 'string' && stObj.uid.trim()) ||
+        (typeof stObj.studentUid === 'string' && stObj.studentUid.trim()) ||
+        (typeof stObj.hqtestUid === 'string' && stObj.hqtestUid.trim()) ||
+        undefined;
+
+      upsertEntry({
+        email,
+        classCode,
+        className,
+        studentCode,
+        stt: stt > 0 ? stt : undefined,
+        studentName: String(stObj.studentName || stObj.fullName || stObj.name || ''),
+        hubStatusLabel: isActivated ? HUB_STATUS_ACTIVATED : HUB_STATUS_PENDING,
+        isActivated,
+        uid,
+        sourceCollection: 'hub_classes',
+        docId: d.id,
+      });
+    });
+  });
+
+  return directory;
 }
 
 export async function linkStudentUidToHubProfile(params: {

@@ -106,6 +106,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'email', 'name', 'role', 'status', 'approval_status', 'pilot_group', 'department',
           'phone', 'school', 'className',
+          'manualClassName', 'hubClassCode', 'hubClassName', 'hubStudentCode',
+          'hubSynced', 'hubSyncedAt', 'hubProfileDocId',
           'approvedBy', 'approvedAt', 'createdAt', 'updatedAt',
           'serverCreatedAt', 'serverUpdatedAt'
         ])
@@ -120,6 +122,13 @@ service cloud.firestore {
         && (!('phone' in data) || (data.phone is string && data.phone.size() <= 32))
         && (!('school' in data) || (data.school is string && data.school.size() <= 200))
         && (!('className' in data) || (data.className is string && data.className.size() <= 80))
+        && (!('manualClassName' in data) || (data.manualClassName is string && data.manualClassName.size() <= 80))
+        && (!('hubClassCode' in data) || (data.hubClassCode is string && data.hubClassCode.size() <= 32))
+        && (!('hubClassName' in data) || (data.hubClassName is string && data.hubClassName.size() <= 120))
+        && (!('hubStudentCode' in data) || (data.hubStudentCode is string && data.hubStudentCode.size() <= 64))
+        && (!('hubSynced' in data) || data.hubSynced is bool)
+        && (!('hubSyncedAt' in data) || (data.hubSyncedAt is string && data.hubSyncedAt.size() <= 64))
+        && (!('hubProfileDocId' in data) || (data.hubProfileDocId is string && data.hubProfileDocId.size() <= 128))
         && (!('approvedBy' in data) || (data.approvedBy is string && data.approvedBy.size() <= 128))
         && (!('approvedAt' in data) || (data.approvedAt is string && data.approvedAt.size() <= 64))
         && ((data.createdAt is string && data.createdAt.size() <= 64) || data.createdAt is timestamp)
@@ -716,8 +725,10 @@ service cloud.firestore {
         && incoming().serverUpdatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'uid', 'email', 'name', 'phone', 'school', 'department', 'className', 'role', 'status',
-            'approval_status', 'pilot_group',
+            'uid', 'email', 'name', 'phone', 'school', 'department', 'className',
+            'manualClassName', 'hubClassCode', 'hubClassName', 'hubStudentCode',
+            'hubSynced', 'hubSyncedAt', 'hubProfileDocId',
+            'role', 'status', 'approval_status', 'pilot_group',
             'approvedBy', 'approvedAt', 'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
           ])) ||
           (isOwner(userId)
@@ -729,6 +740,8 @@ service cloud.firestore {
             && (!('pilot_group' in existing()) ? !('pilot_group' in incoming()) : incoming().pilot_group == existing().pilot_group)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'uid', 'email', 'name', 'phone', 'school', 'department', 'className',
+              'manualClassName', 'hubClassCode', 'hubClassName', 'hubStudentCode',
+              'hubSynced', 'hubSyncedAt', 'hubProfileDocId',
               'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
             ]))
         );
@@ -1497,14 +1510,14 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Shared HTQ Chemistry Hub Collections (hub_classes & hub_learning_profiles)
+    // Shared HTQ Chemistry Hub Collections (hub_classes, hub_students & hub_learning_profiles)
     function isValidHubClass(data) {
       return data.keys().hasAll([
           'id', 'ownerId', 'className', 'classCode', 'updatedAt', 'serverUpdatedAt'
         ])
         && data.keys().hasOnly([
           'id', 'ownerId', 'teacherId', 'ownerEmail', 'teacherName', 'school',
-          'className', 'classCode', 'description', 'assignedExamCodes',
+          'className', 'classCode', 'description', 'assignedExamCodes', 'students',
           'isActive', 'createdAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
         ])
         && isValidId(data.id)
@@ -1521,7 +1534,50 @@ service cloud.firestore {
           && data.assignedExamCodes.size() <= 100
           && (data.assignedExamCodes.size() == 0 || isValidExamCode(data.assignedExamCodes[0]))
         ))
+        && (!('students' in data) || (
+          data.students is list
+          && data.students.size() <= 200
+          && (data.students.size() == 0 || data.students[0] is map)
+        ))
         && (!('isActive' in data) || data.isActive is bool)
+        && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64))
+        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp)
+        && data.serverUpdatedAt is timestamp;
+    }
+
+    function isValidHubStudent(data) {
+      return data.keys().hasAll([
+          'classCode', 'updatedAt', 'serverUpdatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'studentUid', 'hqtestUid', 'email', 'studentEmail',
+          'name', 'studentName', 'fullName', 'classId', 'classCode', 'className',
+          'studentCode', 'stt', 'status', 'syncStatus', 'activationStatus', 'isActivated',
+          'ownerId', 'teacherId', 'activatedAt', 'createdAt', 'updatedAt',
+          'serverCreatedAt', 'serverUpdatedAt'
+        ])
+        && (!('id' in data) || isValidId(data.id))
+        && (!('uid' in data) || (data.uid is string && data.uid.size() <= 128))
+        && (!('studentUid' in data) || (data.studentUid is string && data.studentUid.size() <= 128))
+        && (!('hqtestUid' in data) || (data.hqtestUid is string && data.hqtestUid.size() <= 128))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+        && (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 200))
+        && (!('name' in data) || (data.name is string && data.name.size() <= 150))
+        && (!('studentName' in data) || (data.studentName is string && data.studentName.size() <= 150))
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 150))
+        && (!('classId' in data) || (data.classId is string && data.classId.size() <= 128))
+        && isValidExamCode(data.classCode)
+        && (!('className' in data) || (data.className is string && data.className.size() <= 120))
+        && (!('studentCode' in data) || (data.studentCode is string && data.studentCode.size() <= 64))
+        && (!('stt' in data) || (data.stt is number && data.stt >= 0 && data.stt <= 9999))
+        && (!('status' in data) || (data.status is string && data.status.size() <= 64))
+        && (!('syncStatus' in data) || (data.syncStatus in ['synced', 'pending_registration']))
+        && (!('activationStatus' in data) || (data.activationStatus is string && data.activationStatus.size() <= 64))
+        && (!('isActivated' in data) || data.isActivated is bool)
+        && (!('ownerId' in data) || isValidId(data.ownerId))
+        && (!('teacherId' in data) || isValidId(data.teacherId))
+        && (!('activatedAt' in data) || (data.activatedAt is string && data.activatedAt.size() <= 64))
         && (!('createdAt' in data) || (data.createdAt is string && data.createdAt.size() <= 64))
         && data.updatedAt is string && data.updatedAt.size() <= 64
         && (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp)
@@ -1534,8 +1590,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'classId', 'classCode', 'className', 'stt', 'studentCode',
-          'studentUid', 'studentId', 'studentName', 'fullName', 'studentEmail',
-          'status', 'syncStatus', 'ownerId', 'teacherId',
+          'uid', 'studentUid', 'hqtestUid', 'studentId', 'studentName', 'fullName', 'studentEmail',
+          'status', 'syncStatus', 'hubStatusLabel', 'activatedAt', 'ownerId', 'teacherId',
           'xp', 'playgroundCount', 'playgroundScore', 'wrongTopics',
           'badges', 'testResults', 'aiLearningPath', 'mergedFromIds',
           'joinedAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
@@ -1546,13 +1602,17 @@ service cloud.firestore {
         && (!('className' in data) || (data.className is string && data.className.size() <= 120))
         && data.stt is number && data.stt >= 1 && data.stt <= 9999
         && (!('studentCode' in data) || (data.studentCode is string && data.studentCode.size() <= 64))
+        && (!('uid' in data) || (data.uid is string && data.uid.size() <= 128))
         && (!('studentUid' in data) || (data.studentUid is string && data.studentUid.size() <= 128))
+        && (!('hqtestUid' in data) || (data.hqtestUid is string && data.hqtestUid.size() <= 128))
         && (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128))
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150
         && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 150))
         && (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 200))
-        && (!('status' in data) || (data.status in ['synced', 'pending_registration']))
+        && (!('status' in data) || (data.status in ['synced', 'pending_registration', 'Đã kích hoạt', 'Chờ học sinh đăng ký']))
         && (!('syncStatus' in data) || (data.syncStatus in ['synced', 'pending_registration']))
+        && (!('hubStatusLabel' in data) || (data.hubStatusLabel is string && data.hubStatusLabel.size() <= 64))
+        && (!('activatedAt' in data) || (data.activatedAt is string && data.activatedAt.size() <= 64))
         && (!('ownerId' in data) || isValidId(data.ownerId))
         && (!('teacherId' in data) || isValidId(data.teacherId))
         && data.xp is number && data.xp >= 0 && data.xp <= 10000000
@@ -1572,10 +1632,20 @@ service cloud.firestore {
     function isStudentEmailMatch(data) {
       return isSignedIn()
         && request.auth.token.email is string
-        && ('studentEmail' in data)
-        && data.studentEmail is string
-        && data.studentEmail.size() > 0
-        && data.studentEmail.lower() == request.auth.token.email.lower();
+        && (
+          (
+            ('studentEmail' in data)
+            && data.studentEmail is string
+            && data.studentEmail.size() > 0
+            && data.studentEmail.lower() == request.auth.token.email.lower()
+          )
+          || (
+            ('email' in data)
+            && data.email is string
+            && data.email.size() > 0
+            && data.email.lower() == request.auth.token.email.lower()
+          )
+        );
     }
 
     match /hub_classes/{classId} {
@@ -1602,10 +1672,65 @@ service cloud.firestore {
         && incoming().serverUpdatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'teacherId', 'ownerEmail', 'teacherName', 'school',
-          'className', 'classCode', 'description', 'assignedExamCodes',
+          'className', 'classCode', 'description', 'assignedExamCodes', 'students',
           'isActive', 'updatedAt', 'serverUpdatedAt'
         ]);
       allow delete: if isValidId(classId) && (
+        isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid)
+      );
+    }
+
+    match /hub_students/{studentDocId} {
+      allow get: if isValidId(studentDocId) && isSignedIn() && (
+        isAdmin()
+        || (isActiveTeacher() && existing().ownerId == request.auth.uid)
+        || existing().studentUid == request.auth.uid
+        || existing().uid == request.auth.uid
+        || isStudentEmailMatch(existing())
+      );
+      allow list: if isSignedIn() && (
+        isAdmin()
+        || (isActiveTeacher() && resource.data.ownerId == request.auth.uid)
+        || resource.data.studentUid == request.auth.uid
+        || resource.data.uid == request.auth.uid
+        || isStudentEmailMatch(resource.data)
+      );
+      allow create: if isValidId(studentDocId)
+        && (isActiveTeacher() || isAdmin())
+        && isValidHubStudent(incoming())
+        && (!('id' in incoming()) || incoming().id == studentDocId)
+        && (!('ownerId' in incoming()) || incoming().ownerId == request.auth.uid || isAdmin())
+        && incoming().serverUpdatedAt == request.time;
+      allow update: if isValidId(studentDocId)
+        && isSignedIn()
+        && isValidHubStudent(incoming())
+        && incoming().classCode == existing().classCode
+        && incoming().serverUpdatedAt == request.time
+        && (
+          (
+            (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'studentUid', 'hqtestUid', 'email', 'studentEmail',
+              'name', 'studentName', 'fullName', 'classId', 'className',
+              'studentCode', 'stt', 'status', 'syncStatus', 'activationStatus', 'isActivated',
+              'ownerId', 'teacherId', 'activatedAt', 'updatedAt', 'serverUpdatedAt'
+            ])
+          )
+          || (
+            isActiveStudent()
+            && isStudentEmailMatch(existing())
+            && (!('studentUid' in existing()) || existing().studentUid == '' || existing().studentUid == request.auth.uid)
+            && (!('uid' in existing()) || existing().uid == '' || existing().uid == request.auth.uid)
+            && incoming().uid == request.auth.uid
+            && incoming().studentUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'studentUid', 'hqtestUid', 'email', 'studentEmail',
+              'status', 'syncStatus', 'activationStatus', 'isActivated',
+              'activatedAt', 'updatedAt', 'serverUpdatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(studentDocId) && (
         isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid)
       );
     }
@@ -1644,8 +1769,8 @@ service cloud.firestore {
           (
             (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'classId', 'className', 'studentCode', 'studentUid', 'studentId',
-              'studentName', 'fullName', 'studentEmail', 'status', 'syncStatus',
+              'classId', 'className', 'studentCode', 'uid', 'studentUid', 'hqtestUid', 'studentId',
+              'studentName', 'fullName', 'studentEmail', 'status', 'syncStatus', 'hubStatusLabel', 'activatedAt',
               'ownerId', 'teacherId', 'xp', 'playgroundCount', 'playgroundScore',
               'wrongTopics', 'badges', 'testResults', 'aiLearningPath', 'mergedFromIds',
               'updatedAt', 'serverUpdatedAt'
@@ -1657,6 +1782,7 @@ service cloud.firestore {
             && incoming().studentUid == existing().studentUid
             && incoming().xp >= existing().xp
             && incoming().diff(existing()).affectedKeys().hasOnly([
+              'uid', 'hqtestUid', 'hubStatusLabel', 'activatedAt',
               'testResults', 'xp', 'playgroundCount', 'playgroundScore',
               'wrongTopics', 'badges', 'aiLearningPath', 'studentEmail',
               'status', 'syncStatus', 'updatedAt', 'serverUpdatedAt'
@@ -1670,7 +1796,8 @@ service cloud.firestore {
             && incoming().studentId == request.auth.uid
             && incoming().xp >= existing().xp
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'studentUid', 'studentId', 'status', 'syncStatus',
+              'uid', 'studentUid', 'hqtestUid', 'studentId', 'studentEmail',
+              'status', 'syncStatus', 'hubStatusLabel', 'activatedAt',
               'testResults', 'xp', 'playgroundCount', 'playgroundScore',
               'wrongTopics', 'badges', 'aiLearningPath', 'mergedFromIds',
               'updatedAt', 'serverUpdatedAt'

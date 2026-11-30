@@ -27,7 +27,14 @@ export interface User {
   department?: string; // Tổ chuyên môn (VD: Tổ Hóa học)
   phone?: string;
   avatar?: string;
-  className?: string; // For students
+  className?: string; // For students (auto-replaced by canonical Hub classCode when matched)
+  manualClassName?: string; // Free-text class name originally typed by student before Hub sync
+  hubClassCode?: string; // Canonical Hub class code (e.g. 11HK24)
+  hubClassName?: string; // Canonical Hub class name
+  hubStudentCode?: string; // Canonical Hub student ID (e.g. 11HK24_06)
+  hubSynced?: boolean; // True when linked & activated against HTQ Chemistry Hub
+  hubSyncedAt?: string; // ISO timestamp of last Hub link sync
+  hubProfileDocId?: string; // Matched Hub document ID on dbHub
   school?: string;
   joinedClassIds?: string[];
   approvedBy?: string;
@@ -135,12 +142,16 @@ export interface HubLearningProfile {
   stt: number;
   studentCode?: string; // VD: TCV10H_02
   studentUid?: string;
+  uid?: string;
+  hqtestUid?: string;
   studentId?: string;
   studentName: string;
   fullName?: string;
   studentEmail?: string; // Always normalized lowercase
-  status?: HubAccountSyncStatus;
+  status?: HubAccountSyncStatus | string;
   syncStatus?: HubAccountSyncStatus;
+  hubStatusLabel?: string; // e.g. 'Đã kích hoạt' | 'Chờ học sinh đăng ký'
+  activatedAt?: string;
   ownerId?: string;
   teacherId?: string;
   xp: number;
