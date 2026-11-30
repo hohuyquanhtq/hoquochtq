@@ -4,6 +4,11 @@ import { createPublicExamLinkHandlers } from '../server/publicExamLinkHandler.ts
 import { createCurriculumImportHandlers } from '../server/curriculumImportHandler.ts';
 import { handleSetAdminClaims } from '../server/adminClaimsHandler.ts';
 import {
+  handleClassifyCognitiveLevels,
+  handleExplainChemistryQuestion,
+} from '../server/geminiHandler.ts';
+import { handleGenerateLearningPath } from '../server/learningPathHandler.ts';
+import {
   FIREBASE_PROJECT_ID,
   FIRESTORE_DATABASE_ID,
   checkFirebaseAdminHealth,
@@ -51,6 +56,12 @@ function getRouteTable(): Record<string, (req: ApiRequest) => Promise<ApiRespons
     '/api/admin/set-claims': handleSetAdminClaims,
     '/api/admin/curriculum/import': curriculumImportHandlers.handleImportCurriculum,
     '/api/admin/curriculum/import-history': curriculumImportHandlers.handleGetCurriculumImportHistory,
+    '/api/gemini/classify-levels': handleClassifyCognitiveLevels,
+    '/api/gemini/explain': handleExplainChemistryQuestion,
+    '/api/ai/learning-path': handleGenerateLearningPath,
+    '/api/hub/learning-path': handleGenerateLearningPath,
+    '/api/learning-path': handleGenerateLearningPath,
+    '/api/gemini/learning-path': handleGenerateLearningPath,
   };
 
   return cachedRouteTable;

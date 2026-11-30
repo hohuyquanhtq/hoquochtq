@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { User, Exam, StudentSubmission, ClassEnrollment, HubLearningProfile } from '../../types';
+import {
+  AiLearningPathRecord,
+  User,
+  Exam,
+  StudentSubmission,
+  ClassEnrollment,
+  HubLearningProfile,
+} from '../../types';
 import {
   GraduationCap,
   Play,
@@ -18,13 +25,21 @@ import {
   Trophy,
   Link2,
   Zap,
+  Gamepad2,
+  Route,
+  ShieldCheck,
 } from 'lucide-react';
 import { getUserGreeting, APP_CONFIG } from '../../constants/brand';
 import { StorageService } from '../../services/storage';
 import { ExamShareModal } from '../common/ExamShareModal';
+import { AiLearningPathModal, AiLearningPathTarget } from '../common/AiLearningPathModal';
 import { normalizeExamCode } from '../../utils/urlHelper';
 import { sanitizeExamForStudent } from '../../services/firebase';
-import { HubSyncOutcome } from '../../services/hubService';
+import {
+  computeStudentEcosystemMetrics,
+  HubSyncOutcome,
+  normalizeHubEmail,
+} from '../../services/hubService';
 
 export interface StudentAssignedExamItem {
   exam: Exam;
@@ -122,6 +137,7 @@ interface StudentHomeProps {
   onStartExam: (exam: Exam, studentName: string, studentClass: string, ownerId?: string) => void;
   onOpenExamLanding?: (examCode: string) => void;
   onReviewSubmission: (sub: StudentSubmission) => void;
+  onLearningPathSaved?: (profileDocId: string, path: AiLearningPathRecord) => void;
 }
 
 export const StudentHome: React.FC<StudentHomeProps> = ({
@@ -138,6 +154,7 @@ export const StudentHome: React.FC<StudentHomeProps> = ({
   onStartExam,
   onOpenExamLanding,
   onReviewSubmission,
+  onLearningPathSaved,
 }) => {
   const [examCode, setExamCode] = useState('');
   const [name, setName] = useState(currentUser.name || '');
@@ -145,6 +162,7 @@ export const StudentHome: React.FC<StudentHomeProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isLookingUp, setIsLookingUp] = useState(false);
   const [shareExam, setShareExam] = useState<Exam | null>(null);
+  const [isAiPathModalOpen, setIsAiPathModalOpen] = useState(false);
 
   // Join classroom state
   const [joinClassCode, setJoinClassCode] = useState('');
@@ -175,6 +193,53 @@ export const StudentHome: React.FC<StudentHomeProps> = ({
     });
     return Array.from(map.values());
   }, [hubProfiles]);
+
+  const myEcosystemMetrics = useMemo(() => {
+    const allHubTests = hubProfiles.flatMap((p) => p.testResults || []);
+    const totalPlaygroundCount = hubProfiles.reduce((sum, p) => sum + (p.playgroundCount || 0), 0);
+    const totalPlaygroundScore = hubProfiles.reduce((sum, p) => sum + (p.playgroundScore || 0), 0);
+    const allWrongTopics = hubProfiles.flatMap((p) => p.wrongTopics || []);
+    return computeStudentEcosystemMetrics(
+      {
+        studentEmail: normalizeHubEmail(currentUser.email || primaryHubProfile?.studentEmail),
+        studentUid: currentUser.uid || currentUser.id,
+        studentId: currentUser.uid || currentUser.id,
+        studentCode: primaryHubProfile?.studentCode,
+        studentName: currentUser.name,
+        syncStatus: 'synced',
+        xp: totalHubXp,
+        playgroundCount: totalPlaygroundCount,
+        playgroundScore: totalPlaygroundScore,
+        wrongTopics: allWrongTopics,
+        badges: earnedBadges.map((b) => ({ ...b, earnedAt: '' })),
+        testResults: allHubTests,
+      },
+      submissions
+    );
+  }, [currentUser, hubProfiles, primaryHubProfile, totalHubXp, earnedBadges, submissions]);
+
+  const myAiPathTarget: AiLearningPathTarget = useMemo(
+    () => ({
+      studentName: currentUser.name || name || 'Học sinh',
+      studentEmail: myEcosystemMetrics.normalizedEmail,
+      studentCode: primaryHubProfile?.studentCode,
+      classId: primaryHubProfile?.classId || enrollments[0]?.classId,
+      classCode: primaryHubProfile?.classCode || enrollments[0]?.classCode,
+      className: primaryHubProfile?.className || enrollments[0]?.className || className,
+      hubProfileDocId: primaryHubProfile?.id,
+      syncStatus: 'synced',
+      hqtestCount: myEcosystemMetrics.hqtestCount,
+      hqtestAvgScore: myEcosystemMetrics.hqtestAvgScore,
+      playgroundCount: myEcosystemMetrics.playgroundCount,
+      playgroundScore: myEcosystemMetrics.playgroundScore,
+      totalXp: myEcosystemMetrics.totalXp,
+      badgeCount: myEcosystemMetrics.badgeCount,
+      wrongTopics: myEcosystemMetrics.wrongTopics,
+      testResults: myEcosystemMetrics.combinedTestResults,
+      existingPath: primaryHubProfile?.aiLearningPath,
+    }),
+    [currentUser.name, name, className, primaryHubProfile, enrollments, myEcosystemMetrics]
+  );
 
   useEffect(() => {
     setName(currentUser.name || '');
@@ -562,19 +627,35 @@ export const StudentHome: React.FC<StudentHomeProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-xs font-extrabold">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              Đã đồng bộ tài khoản
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-800 text-xs font-bold">
+              <Gamepad2 className="w-3.5 h-3.5 text-sky-600" />
+              Sân chơi Hóa học: {myEcosystemMetrics.playgroundCount} lượt
+            </span>
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-extrabold">
               <Sparkles className="w-3.5 h-3.5 text-amber-500" />
               {totalHubXp} XP
             </span>
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
               <Award className="w-3.5 h-3.5 text-emerald-600" />
               {earnedBadges.length} huy hiệu
             </span>
             {primaryHubProfile && (
-              <span className="px-2.5 py-1.5 rounded-full bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
-                STT #{primaryHubProfile.stt} · {primaryHubProfile.classCode}
+              <span className="px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
+                {primaryHubProfile.studentCode || `STT #${primaryHubProfile.stt} · ${primaryHubProfile.classCode}`}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setIsAiPathModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-emerald-700 text-amber-300 hover:text-white text-xs font-bold transition-colors shadow-xs"
+            >
+              <Route className="w-3.5 h-3.5" />
+              <span>Tạo lộ trình AI cá nhân</span>
+            </button>
           </div>
         </div>
 
@@ -937,6 +1018,14 @@ export const StudentHome: React.FC<StudentHomeProps> = ({
 
       {/* Share & QR Modal */}
       <ExamShareModal isOpen={!!shareExam} exam={shareExam} onClose={() => setShareExam(null)} />
+
+      {/* Student AI Personalized Learning Path Modal */}
+      <AiLearningPathModal
+        isOpen={isAiPathModalOpen}
+        target={myAiPathTarget}
+        onClose={() => setIsAiPathModalOpen(false)}
+        onPathSaved={onLearningPathSaved}
+      />
     </div>
   );
 };

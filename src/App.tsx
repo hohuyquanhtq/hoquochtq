@@ -18,6 +18,7 @@ import {
   HubLearningProfile,
   UploadRecord,
   ExamAnswerReviewCheck,
+  AiLearningPathRecord,
 } from './types';
 import { StorageService } from './services/storage';
 import { Header, WorkspaceFooter, type HeaderNotificationItem } from './components/common/Header';
@@ -74,12 +75,14 @@ import {
 import {
   awardPlaygroundRewardToHubProfile,
   fetchStudentHubProfilesByUid,
+  importClassRosterFromExcelToHub,
   linkStudentUidToHubProfile,
   mapHubProfileToEnrollment,
   recordExamResultToHubProfile,
   saveHubStudentProfile,
   sortHubProfilesByStt,
 } from './services/hubService';
+import type { ParsedRosterRow } from './services/classRosterExcelService';
 import { canMoveFolder, normalizeFolderId } from './utils/folderTree';
 import { joinClassByCode } from './services/authService';
 import { gradeSubmission } from './utils/gradingEngine';
@@ -950,6 +953,7 @@ export default function App() {
     classId: string;
     className: string;
     stt: number;
+    studentCode?: string;
     studentName: string;
     studentEmail?: string;
     studentUid?: string;
@@ -967,6 +971,50 @@ export default function App() {
       const filtered = prev.filter((en) => en.id !== enrollment.id);
       return sortHubProfilesByStt([...filtered, enrollment]);
     });
+  };
+
+  const handleImportExcelStudents = async (classroom: Classroom, rows: ParsedRosterRow[]) => {
+    if (!activeUid) {
+      throw new Error('Vui lòng đăng nhập để nhập danh sách lớp từ Excel.');
+    }
+    const summary = await importClassRosterFromExcelToHub({
+      classroom,
+      rows,
+      ownerId: activeUid,
+    });
+    const importedEnrollments = summary.profiles.map((p) =>
+      mapHubProfileToEnrollment(p, classroom)
+    );
+    const importedIds = new Set(importedEnrollments.map((e) => e.id));
+    const importedEmails = new Set(
+      importedEnrollments.map((e) => (e.studentEmail || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const normCode = normalizeExamCode(classroom.classCode);
+
+    setEnrollments((prev) => {
+      const kept = prev.filter((en) => {
+        if (importedIds.has(en.id)) return false;
+        const sameClass = en.classId === classroom.id || normalizeExamCode(en.classCode) === normCode;
+        const email = (en.studentEmail || '').trim().toLowerCase();
+        if (sameClass && email && importedEmails.has(email)) return false;
+        return true;
+      });
+      return sortHubProfilesByStt([...kept, ...importedEnrollments]);
+    });
+    return summary;
+  };
+
+  const handleLearningPathSaved = (profileDocId: string, path: AiLearningPathRecord) => {
+    setEnrollments((prev) =>
+      prev.map((en) =>
+        en.hubProfileDocId === profileDocId || en.id === profileDocId
+          ? { ...en, aiLearningPath: path }
+          : en
+      )
+    );
+    setStudentHubProfiles((prev) =>
+      prev.map((p) => (p.id === profileDocId ? { ...p, aiLearningPath: path } : p))
+    );
   };
 
   const handleLinkHubProfile = async (
@@ -1908,6 +1956,8 @@ export default function App() {
                 onRemoveEnrollment={handleRemoveEnrollment}
                 onRefreshHub={handleRefreshTeacherHub}
                 onAddHubStudent={handleAddHubStudent}
+                onImportExcelStudents={handleImportExcelStudents}
+                onLearningPathSaved={handleLearningPathSaved}
               />
             )}
 
@@ -2080,6 +2130,7 @@ export default function App() {
                 )
               }
               onReviewSubmission={handleReviewSubmission}
+              onLearningPathSaved={handleLearningPathSaved}
             />
           </ProtectedRoute>
         )}

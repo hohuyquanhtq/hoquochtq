@@ -46,6 +46,7 @@ import {
   fetchHubLearningProfilesByClassCodes,
   fetchStudentHubProfilesByUid,
   mapHubProfileToEnrollment,
+  reconcileHubProfilesByEmailOnAuth,
   sortHubProfilesByStt,
   syncClassroomToHub,
   deleteClassroomFromHub,
@@ -903,6 +904,13 @@ export async function fetchStudentWorkspaceFromFirestore(
       submissions: [],
       hubProfiles: [],
     };
+  }
+
+  if (studentEmail && studentEmail.trim()) {
+    await reconcileHubProfilesByEmailOnAuth({
+      uid,
+      email: studentEmail,
+    }).catch(() => {});
   }
 
   const [enSnap, subSnap, hubProfiles] = await Promise.all([

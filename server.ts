@@ -10,6 +10,7 @@ import {
   handleClassifyCognitiveLevels,
   handleExplainChemistryQuestion,
 } from './server/geminiHandler.ts';
+import { handleGenerateLearningPath } from './server/learningPathHandler.ts';
 import {
   checkFirebaseAdminHealth,
   getFirebaseEnvCheck,
@@ -158,6 +159,10 @@ async function startServer() {
   app.all('/api/exams/sync-link-status', wrapExpress(publicLinkHandlers.handleSyncPublicExamLinkStatus));
   app.all('/api/gemini/classify-levels', wrapExpress(handleClassifyCognitiveLevels));
   app.all('/api/gemini/explain', wrapExpress(handleExplainChemistryQuestion));
+  app.all('/api/ai/learning-path', wrapExpress(handleGenerateLearningPath));
+  app.all('/api/hub/learning-path', wrapExpress(handleGenerateLearningPath));
+  app.all('/api/learning-path', wrapExpress(handleGenerateLearningPath));
+  app.all('/api/gemini/learning-path', wrapExpress(handleGenerateLearningPath));
   app.use('/api', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.status(404).json({

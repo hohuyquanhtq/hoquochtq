@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Users,
   Plus,
@@ -17,11 +17,37 @@ import {
   Sparkles,
   Award,
   Database,
+  FileSpreadsheet,
+  Download,
+  Upload,
+  ShieldCheck,
+  Clock,
+  Gamepad2,
+  Route,
+  X,
 } from 'lucide-react';
-import { Classroom, ClassEnrollment, Exam, StudentSubmission, User } from '../../types';
+import {
+  AiLearningPathRecord,
+  Classroom,
+  ClassEnrollment,
+  Exam,
+  StudentSubmission,
+  User,
+} from '../../types';
 import { normalizeExamCode } from '../../utils/urlHelper';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { AiLearningPathModal, AiLearningPathTarget } from '../common/AiLearningPathModal';
 import { getHubFirebaseInfo } from '../../services/firebase';
+import {
+  computeStudentEcosystemMetrics,
+  ExcelClassImportSummary,
+} from '../../services/hubService';
+import {
+  downloadClassRosterExcelTemplate,
+  parseClassRosterExcelFile,
+  ParsedRosterRow,
+  RosterExcelParseResult,
+} from '../../services/classRosterExcelService';
 
 interface ClassManagerProps {
   currentUser: User;
@@ -38,10 +64,16 @@ interface ClassManagerProps {
     classId: string;
     className: string;
     stt: number;
+    studentCode?: string;
     studentName: string;
     studentEmail?: string;
     studentUid?: string;
   }) => Promise<void>;
+  onImportExcelStudents?: (
+    classroom: Classroom,
+    rows: ParsedRosterRow[]
+  ) => Promise<ExcelClassImportSummary>;
+  onLearningPathSaved?: (profileDocId: string, path: AiLearningPathRecord) => void;
 }
 
 function generateClassCode(): string {
@@ -64,6 +96,8 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
   onRemoveEnrollment,
   onRefreshHub,
   onAddHubStudent,
+  onImportExcelStudents,
+  onLearningPathSaved,
 }) => {
   const [selectedClassId, setSelectedClassId] = useState<string>(classes[0]?.id || '');
   const [isCreating, setIsCreating] = useState(false);
@@ -78,9 +112,21 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
   // Add student to hub_learning_profiles modal state
   const [isAddingStudent, setIsAddingStudent] = useState(false);
   const [studentStt, setStudentStt] = useState('1');
+  const [studentCodeInput, setStudentCodeInput] = useState('');
   const [studentName, setStudentName] = useState('');
   const [studentEmail, setStudentEmail] = useState('');
   const [studentUidInput, setStudentUidInput] = useState('');
+
+  // Excel import state
+  const excelInputRef = useRef<HTMLInputElement | null>(null);
+  const [excelPreview, setExcelPreview] = useState<{
+    fileName: string;
+    parsed: RosterExcelParseResult;
+  } | null>(null);
+  const [isImportingExcel, setIsImportingExcel] = useState(false);
+
+  // AI Personalized Learning Path modal state
+  const [aiPathTarget, setAiPathTarget] = useState<AiLearningPathTarget | null>(null);
 
   // In-app ConfirmDialog state (replaces window.confirm)
   const [pendingDeleteClass, setPendingDeleteClass] = useState<Classroom | null>(null);
@@ -106,6 +152,32 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
     () => (selectedClass ? getStudentsForClass(selectedClass) : []),
     [selectedClass, enrollments]
   );
+
+  const studentMetricsMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeStudentEcosystemMetrics>>();
+    classStudents.forEach((en) => {
+      map.set(en.id, computeStudentEcosystemMetrics(en, submissions));
+    });
+    return map;
+  }, [classStudents, submissions]);
+
+  const classEcosystemSummary = useMemo(() => {
+    let syncedCount = 0;
+    let pendingCount = 0;
+    let totalHqtest = 0;
+    let totalPlaygroundPlays = 0;
+
+    classStudents.forEach((en) => {
+      const m = studentMetricsMap.get(en.id);
+      if (!m) return;
+      if (m.syncStatus === 'synced') syncedCount += 1;
+      else pendingCount += 1;
+      totalHqtest += m.hqtestCount;
+      totalPlaygroundPlays += m.playgroundCount;
+    });
+
+    return { syncedCount, pendingCount, totalHqtest, totalPlaygroundPlays };
+  }, [classStudents, studentMetricsMap]);
 
   const nextSuggestedStt = useMemo(() => {
     const maxStt = classStudents.reduce(
@@ -133,7 +205,7 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
       await onRefreshHub();
       setFeedback({
         type: 'success',
-        text: `Đã đồng bộ danh sách lớp (hub_classes) và hồ sơ học sinh (hub_learning_profiles) từ dbHub (${hubInfo.projectId}).`,
+        text: `Đã đồng bộ danh sách lớp (hub_classes) và hồ sơ học sinh theo Email (hub_learning_profiles) từ dbHub (${hubInfo.projectId}).`,
       });
     } catch (err) {
       setFeedback({
@@ -208,6 +280,14 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
       setFeedback({ type: 'error', text: 'Vui lòng nhập họ và tên học sinh.' });
       return;
     }
+    const cleanEmail = studentEmail.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setFeedback({
+        type: 'error',
+        text: 'Vui lòng nhập địa chỉ Email hợp lệ để làm khóa đồng bộ duy nhất giữa Hub – HQTest – Sân chơi.',
+      });
+      return;
+    }
 
     setIsSaving(true);
     setFeedback(null);
@@ -217,17 +297,21 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
         classId: selectedClass.id,
         className: selectedClass.className,
         stt: parsedStt,
+        studentCode:
+          studentCodeInput.trim().toUpperCase() ||
+          `${selectedClass.classCode}_${String(parsedStt).padStart(2, '0')}`,
         studentName: studentName.trim(),
-        studentEmail: studentEmail.trim() || undefined,
+        studentEmail: cleanEmail,
         studentUid: studentUidInput.trim() || undefined,
       });
+      setStudentCodeInput('');
       setStudentName('');
       setStudentEmail('');
       setStudentUidInput('');
       setIsAddingStudent(false);
       setFeedback({
         type: 'success',
-        text: `Đã lưu hồ sơ học sinh #${parsedStt} (${selectedClass.classCode}_${parsedStt}) vào hub_learning_profiles.`,
+        text: `Đã lưu & đồng bộ hồ sơ #${parsedStt} (${cleanEmail}) vào hub_learning_profiles/${selectedClass.classCode}_${parsedStt} (giữ nguyên mật khẩu gốc nếu đã có tài khoản).`,
       });
     } catch (err) {
       setFeedback({
@@ -236,6 +320,54 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
       });
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleExcelFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !selectedClass) return;
+
+    setFeedback(null);
+    try {
+      const parsed = await parseClassRosterExcelFile(file, selectedClass.classCode);
+      setExcelPreview({
+        fileName: file.name,
+        parsed,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text:
+          err instanceof Error
+            ? `Không thể đọc file Excel: ${err.message}`
+            : 'Không thể đọc file Excel tải lên.',
+      });
+    }
+  };
+
+  const handleConfirmExcelImport = async () => {
+    if (!selectedClass || !excelPreview || !onImportExcelStudents) return;
+    if (excelPreview.parsed.validRows.length === 0) return;
+
+    setIsImportingExcel(true);
+    setFeedback(null);
+    try {
+      const summary = await onImportExcelStudents(selectedClass, excelPreview.parsed.validRows);
+      setExcelPreview(null);
+      setFeedback({
+        type: summary.errors.length > 0 && summary.profiles.length === 0 ? 'error' : 'success',
+        text: `Nhập lớp từ Excel hoàn tất (${summary.profiles.length}/${summary.totalProcessed} học sinh): Đã đồng bộ tài khoản sẵn có: ${summary.syncedCount} • Chờ đăng ký (pending_registration): ${summary.pendingCount}${
+          summary.mergedCount > 0 ? ` • Đã gộp trùng email: ${summary.mergedCount}` : ''
+        }. Không tự sinh hay ghi đè bất kỳ mật khẩu nào.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Lỗi khi đồng bộ danh sách lớp từ Excel.',
+      });
+    } finally {
+      setIsImportingExcel(false);
     }
   };
 
@@ -277,14 +409,38 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
     }
   };
 
+  const handleOpenStudentAiPath = (en: ClassEnrollment) => {
+    if (!selectedClass) return;
+    const metrics = studentMetricsMap.get(en.id) || computeStudentEcosystemMetrics(en, submissions);
+    setAiPathTarget({
+      studentName: en.studentName,
+      studentEmail: metrics.normalizedEmail,
+      studentCode: en.studentCode,
+      classId: selectedClass.id,
+      classCode: selectedClass.classCode,
+      className: selectedClass.className,
+      hubProfileDocId: en.hubProfileDocId,
+      syncStatus: metrics.syncStatus,
+      hqtestCount: metrics.hqtestCount,
+      hqtestAvgScore: metrics.hqtestAvgScore,
+      playgroundCount: metrics.playgroundCount,
+      playgroundScore: metrics.playgroundScore,
+      totalXp: metrics.totalXp,
+      badgeCount: metrics.badgeCount,
+      wrongTopics: metrics.wrongTopics,
+      testResults: metrics.combinedTestResults,
+      existingPath: en.aiLearningPath,
+    });
+  };
+
   return (
     <div className="space-y-6">
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2 text-emerald-700 font-bold text-xs uppercase tracking-wider">
             <Users className="w-4 h-4" />
-            <span>Quản Lý Lớp Học &amp; Hồ Sơ Học Sinh Dùng Chung</span>
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold normal-case tracking-normal">
+            <span>Quản Lý Lớp &amp; Mã Học Sinh — Đồng Bộ 3 Nền Tảng Qua Email</span>
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-700 text-[10px] font-bold normal-case tracking-normal">
               <Database className="w-3 h-3" />
               dbHub · {hubInfo.projectId}
             </span>
@@ -293,8 +449,8 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
             Lớp Học Của Tôi ({classes.length} lớp)
           </h1>
           <p className="text-xs md:text-sm text-slate-500 mt-1">
-            Đồng bộ trực tiếp từ <code className="font-mono text-slate-700">hub_classes</code> và danh sách học sinh{' '}
-            <code className="font-mono text-slate-700">hub_learning_profiles</code> (sắp xếp theo STT tăng dần).
+            Nhập lớp chuẩn Excel (STT, Mã học sinh, Họ và tên, Email) — tự động hợp nhất tài khoản duy nhất theo Email giữa{' '}
+            <strong>HTQ Hub – HQTest – Sân chơi Hóa học</strong> mà không ghi đè mật khẩu.
           </p>
         </div>
 
@@ -461,6 +617,47 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                 </div>
               </div>
 
+              {/* 3-Platform Ecosystem Overview Strip */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Đã đồng bộ TK</span>
+                  </div>
+                  <p className="text-lg font-extrabold text-slate-900 mt-0.5">
+                    {classEcosystemSummary.syncedCount}
+                    <span className="text-xs font-semibold text-slate-400">/{classStudents.length}</span>
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-800">
+                    <Clock className="w-3.5 h-3.5" />
+                    <span>Chờ đăng ký</span>
+                  </div>
+                  <p className="text-lg font-extrabold text-slate-900 mt-0.5">
+                    {classEcosystemSummary.pendingCount}
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-sky-50/70 border border-sky-200">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-sky-800">
+                    <BookOpen className="w-3.5 h-3.5" />
+                    <span>HQTest (Bài làm)</span>
+                  </div>
+                  <p className="text-lg font-extrabold text-slate-900 mt-0.5">
+                    {classEcosystemSummary.totalHqtest} bài
+                  </p>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-white">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
+                    <Gamepad2 className="w-3.5 h-3.5" />
+                    <span>Sân chơi Hóa học</span>
+                  </div>
+                  <p className="text-lg font-extrabold text-white mt-0.5">
+                    {classEcosystemSummary.totalPlaygroundPlays} lượt
+                  </p>
+                </div>
+              </div>
+
               {/* Assigned Exams */}
               <div className="space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-2">
@@ -517,50 +714,90 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                     <GraduationCap className="w-4 h-4 text-emerald-600" />
                     <span>Học sinh trong lớp ({classStudents.length}) — Sắp xếp theo STT</span>
                   </h3>
-                  {onAddHubStudent && (
+
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => {
-                        setStudentStt(nextSuggestedStt);
-                        setIsAddingStudent(true);
-                      }}
-                      className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      onClick={() =>
+                        downloadClassRosterExcelTemplate(
+                          selectedClass.classCode,
+                          selectedClass.className
+                        )
+                      }
+                      className="px-2.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      title="Tải file Excel mẫu gồm STT, Mã học sinh, Họ và tên, Email"
                     >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      <span>Thêm HS (Hub)</span>
+                      <Download className="w-3.5 h-3.5 text-slate-500" />
+                      <span>File Excel mẫu</span>
                     </button>
-                  )}
+
+                    {onImportExcelStudents && (
+                      <>
+                        <input
+                          ref={excelInputRef}
+                          type="file"
+                          accept=".xlsx,.xls,.csv"
+                          onChange={(e) => void handleExcelFileSelected(e)}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => excelInputRef.current?.click()}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 transition-colors shadow-2xs"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                          <span>Nhập lớp từ Excel</span>
+                        </button>
+                      </>
+                    )}
+
+                    {onAddHubStudent && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStudentStt(nextSuggestedStt);
+                          setStudentCodeInput(
+                            `${selectedClass.classCode}_${String(nextSuggestedStt).padStart(2, '0')}`
+                          );
+                          setIsAddingStudent(true);
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        <span>Thêm HS (Hub)</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {classStudents.length === 0 ? (
-                  <div className="p-6 rounded-xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-500">
-                    Chưa có học sinh nào trong <code className="font-mono">hub_learning_profiles</code> cho mã lớp{' '}
-                    <strong className="font-mono text-sky-700">{selectedClass.classCode}</strong>.
+                  <div className="p-6 rounded-xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-500 space-y-2">
+                    <p>
+                      Chưa có học sinh nào trong <code className="font-mono">hub_learning_profiles</code> cho mã lớp{' '}
+                      <strong className="font-mono text-sky-700">{selectedClass.classCode}</strong>.
+                    </p>
+                    <p className="text-[11px] text-slate-400">
+                      Tải file mẫu Excel (STT, Mã học sinh, Họ và tên, Email) và chọn <strong>Nhập lớp từ Excel</strong> để đồng bộ hàng loạt.
+                    </p>
                   </div>
                 ) : (
                   <div className="overflow-x-auto border border-slate-200 rounded-xl">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-50 text-slate-600 uppercase text-[10px] font-bold border-b border-slate-200">
                         <tr>
-                          <th className="py-2.5 px-3 text-center w-14">STT</th>
-                          <th className="py-2.5 px-3">Họ và tên</th>
-                          <th className="py-2.5 px-3">Email / Hồ sơ</th>
+                          <th className="py-2.5 px-3 text-center w-12">STT</th>
+                          <th className="py-2.5 px-3">Mã HS &amp; Họ tên</th>
+                          <th className="py-2.5 px-3">Email &amp; Trạng thái đồng bộ</th>
+                          <th className="py-2.5 px-3">HQTest &amp; Sân chơi</th>
                           <th className="py-2.5 px-3 text-center">XP</th>
-                          <th className="py-2.5 px-3 text-center">Kết quả / Huy hiệu</th>
                           <th className="py-2.5 px-3 text-right">Thao tác</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {classStudents.map((en, idx) => {
-                          const stuSubs = submissions.filter(
-                            (s) =>
-                              (en.studentUid && s.studentId === en.studentUid) ||
-                              s.studentId === en.studentId ||
-                              s.studentName === en.studentName
-                          );
-                          const hubTestsCount = Array.isArray(en.testResults) ? en.testResults.length : 0;
-                          const badgeCount = Array.isArray(en.badges) ? en.badges.length : 0;
-                          const totalTestsDisplay = Math.max(stuSubs.length, hubTestsCount);
+                          const metrics =
+                            studentMetricsMap.get(en.id) ||
+                            computeStudentEcosystemMetrics(en, submissions);
 
                           return (
                             <tr key={en.id} className="hover:bg-slate-50/80">
@@ -569,46 +806,78 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                               </td>
                               <td className="py-2.5 px-3">
                                 <div className="font-bold text-slate-900">{en.studentName}</div>
-                                {en.hubProfileDocId && (
-                                  <span className="font-mono text-[10px] text-slate-400">
-                                    {en.hubProfileDocId}
+                                <div className="font-mono text-[10px] text-sky-700 font-semibold">
+                                  {en.studentCode || en.hubProfileDocId || '—'}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="font-mono text-[11px] text-slate-700">
+                                  {metrics.normalizedEmail || 'Chưa gắn email'}
+                                </div>
+                                <div className="mt-1">
+                                  {metrics.syncStatus === 'synced' ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-bold text-[10px]">
+                                      <ShieldCheck className="w-3 h-3" />
+                                      Đã đồng bộ tài khoản
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-700 font-bold text-[10px]">
+                                      <Clock className="w-3 h-3" />
+                                      Chờ đăng ký
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 space-y-1">
+                                <div className="flex items-center gap-1.5 text-[11px]">
+                                  <span className="font-bold text-sky-700">
+                                    HQTest: {metrics.hqtestCount} bài
                                   </span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">
-                                <div>{en.studentEmail || 'Chưa gắn email'}</div>
-                                {en.studentUid && (
-                                  <div className="text-[10px] text-emerald-700">
-                                    UID: {en.studentUid.slice(0, 12)}…
-                                  </div>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 text-center">
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-700 font-bold text-[11px]">
-                                  <Sparkles className="w-3 h-3" />
-                                  {en.xp ?? 0}
-                                </span>
+                                  {metrics.hqtestAvgScore !== null && (
+                                    <span className="text-[10px] text-slate-500">
+                                      (TB {metrics.hqtestAvgScore.toFixed(1)}đ)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700">
+                                  <Gamepad2 className="w-3 h-3 shrink-0" />
+                                  <span>Sân chơi Hóa học: {metrics.playgroundCount} lượt</span>
+                                </div>
                               </td>
                               <td className="py-2.5 px-3 text-center">
-                                <div className="flex items-center justify-center gap-2">
-                                  <span className="font-bold text-sky-700">{totalTestsDisplay} bài</span>
-                                  {badgeCount > 0 && (
-                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-bold text-[10px]">
+                                <div className="flex flex-col items-center gap-1">
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-700 font-bold text-[11px]">
+                                    <Sparkles className="w-3 h-3" />
+                                    {metrics.totalXp}
+                                  </span>
+                                  {metrics.badgeCount > 0 && (
+                                    <span className="inline-flex items-center gap-0.5 text-emerald-700 font-bold text-[10px]">
                                       <Award className="w-3 h-3" />
-                                      {badgeCount}
+                                      {metrics.badgeCount} HH
                                     </span>
                                   )}
                                 </div>
                               </td>
                               <td className="py-2.5 px-3 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => setPendingDeleteEnrollment(en)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                                  title="Xóa khỏi lớp"
-                                >
-                                  <UserMinus className="w-4 h-4" />
-                                </button>
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenStudentAiPath(en)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-emerald-700 text-amber-300 hover:text-white text-[11px] font-bold inline-flex items-center gap-1 transition-colors"
+                                    title="Xem hồ sơ 3 nền tảng & Tạo lộ trình AI cá nhân"
+                                  >
+                                    <Route className="w-3.5 h-3.5" />
+                                    <span>Lộ trình AI</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDeleteEnrollment(en)}
+                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                    title="Xóa khỏi lớp"
+                                  >
+                                    <UserMinus className="w-4 h-4" />
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           );
@@ -623,6 +892,131 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
         </div>
       </div>
 
+      {/* Excel Import Preview Modal */}
+      {excelPreview && selectedClass && (
+        <div className="fixed inset-0 z-[65] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[88vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-emerald-300 text-xs font-bold">
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Xem trước nhập lớp từ Excel — {selectedClass.className} ({selectedClass.classCode})</span>
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Tệp: <strong className="text-white">{excelPreview.fileName}</strong> • Hợp lệ:{' '}
+                  <strong className="text-emerald-300">{excelPreview.parsed.validRows.length}</strong> /{' '}
+                  {excelPreview.parsed.totalDataRows} dòng
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExcelPreview(null)}
+                className="p-1.5 rounded-lg text-slate-300 hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 flex-1">
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                <p className="font-bold flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  Quy tắc Đồng bộ Tài khoản Duy nhất theo Email (Single Account Sync):
+                </p>
+                <ul className="list-disc pl-5 text-[11px] space-y-0.5 text-emerald-800">
+                  <li>
+                    Mọi Email đã được chuẩn hóa <code className="font-mono">trim().toLowerCase()</code> làm khóa định danh duy nhất trên cả 3 trang.
+                  </li>
+                  <li>
+                    <strong>Tuyệt đối không tạo mật khẩu mới và không ghi đè mật khẩu cũ</strong> trong Firebase Auth.
+                  </li>
+                  <li>
+                    Email đã có tài khoản sẽ tự liên kết &amp; gộp trùng về 1 UID duy nhất (hiển thị <em>&ldquo;Đã đồng bộ tài khoản&rdquo;</em>); email chưa đăng ký sẽ lưu trạng thái <em>&ldquo;Chờ đăng ký&rdquo;</em> để học sinh tự nhận lớp khi đăng ký đúng email.
+                  </li>
+                </ul>
+              </div>
+
+              {excelPreview.parsed.duplicateEmails.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  <strong>Phát hiện Email lặp trong file (đã tự động khử trùng):</strong>{' '}
+                  <span className="font-mono">{excelPreview.parsed.duplicateEmails.join(', ')}</span>
+                </div>
+              )}
+
+              {excelPreview.parsed.errors.length > 0 && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-1">
+                  <p className="font-bold">
+                    Các dòng bị bỏ qua do thiếu Email hoặc sai định dạng ({excelPreview.parsed.errors.length}):
+                  </p>
+                  <ul className="list-disc pl-5 space-y-0.5 max-h-28 overflow-y-auto text-[11px]">
+                    {excelPreview.parsed.errors.map((err, idx) => (
+                      <li key={idx}>{err.message}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {excelPreview.parsed.validRows.length > 0 ? (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-slate-600 uppercase text-[10px] font-bold border-b border-slate-200">
+                      <tr>
+                        <th className="py-2 px-3 text-center w-14">STT</th>
+                        <th className="py-2 px-3">Mã học sinh</th>
+                        <th className="py-2 px-3">Họ và tên</th>
+                        <th className="py-2 px-3">Email chuẩn hóa</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {excelPreview.parsed.validRows.map((row) => (
+                        <tr key={`${row.stt}_${row.email}`}>
+                          <td className="py-2 px-3 text-center font-mono font-bold text-slate-700">
+                            {row.stt}
+                          </td>
+                          <td className="py-2 px-3 font-mono font-semibold text-sky-700">
+                            {row.studentCode}
+                          </td>
+                          <td className="py-2 px-3 font-semibold text-slate-900">{row.fullName}</td>
+                          <td className="py-2 px-3 font-mono text-emerald-700">{row.email}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="p-6 text-center text-xs text-rose-600 font-semibold">
+                  Không có dòng học sinh hợp lệ nào để nhập. Vui lòng kiểm tra cột Email bắt buộc trong file Excel.
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isImportingExcel}
+                onClick={() => setExcelPreview(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-slate-700 text-xs font-bold"
+              >
+                Hủy bỏ
+              </button>
+              <button
+                type="button"
+                disabled={isImportingExcel || excelPreview.parsed.validRows.length === 0}
+                onClick={() => void handleConfirmExcelImport()}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>
+                  {isImportingExcel
+                    ? 'Đang đồng bộ lên dbHub...'
+                    : `Xác nhận đồng bộ ${excelPreview.parsed.validRows.length} học sinh`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Create Class Modal */}
       {isCreating && (
         <div className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
@@ -636,7 +1030,7 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                   required
                   value={newClassName}
                   onChange={(e) => setNewClassName(e.target.value)}
-                  placeholder="VD: 12 Hóa 1 - Chuyên Nguyễn Bỉnh Khiêm"
+                  placeholder="VD: 10 Hóa - Chuyên Nguyễn Bỉnh Khiêm"
                   className="w-full p-2.5 rounded-xl border border-slate-200 font-semibold focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -699,10 +1093,11 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                 Thêm hồ sơ học sinh vào lớp {selectedClass.className}
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Lưu trực tiếp tại{' '}
+                Lưu tại{' '}
                 <code className="font-mono text-emerald-700">
                   hub_learning_profiles/{selectedClass.classCode}_{studentStt || '?'}
-                </code>
+                </code>{' '}
+                và tự động đồng bộ theo Email (không ghi đè mật khẩu).
               </p>
             </div>
             <form onSubmit={handleAddStudentSubmit} className="space-y-3.5 text-xs">
@@ -715,41 +1110,61 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                     max={999}
                     required
                     value={studentStt}
-                    onChange={(e) => setStudentStt(e.target.value)}
+                    onChange={(e) => {
+                      setStudentStt(e.target.value);
+                      if (e.target.value) {
+                        setStudentCodeInput(
+                          `${selectedClass.classCode}_${String(e.target.value).padStart(2, '0')}`
+                        );
+                      }
+                    }}
                     className="w-full p-2.5 rounded-xl border border-slate-200 font-mono font-bold text-center"
                   />
                 </div>
                 <div className="col-span-2">
-                  <label className="block font-bold text-slate-700 mb-1">Họ và tên học sinh *</label>
+                  <label className="block font-bold text-slate-700 mb-1">Mã học sinh (VD: TCV10H_02)</label>
                   <input
                     type="text"
-                    required
-                    value={studentName}
-                    onChange={(e) => setStudentName(e.target.value)}
-                    placeholder="Nguyễn Minh Khôi"
-                    className="w-full p-2.5 rounded-xl border border-slate-200 font-semibold"
+                    value={studentCodeInput}
+                    onChange={(e) => setStudentCodeInput(e.target.value.toUpperCase())}
+                    placeholder={`${selectedClass.classCode}_01`}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 font-mono font-semibold uppercase"
                   />
                 </div>
               </div>
               <div>
-                <label className="block font-bold text-slate-700 mb-1">Email học sinh (tùy chọn)</label>
+                <label className="block font-bold text-slate-700 mb-1">Họ và tên học sinh *</label>
                 <input
-                  type="email"
-                  value={studentEmail}
-                  onChange={(e) => setStudentEmail(e.target.value)}
-                  placeholder="hocsinh@gmail.com"
-                  className="w-full p-2.5 rounded-xl border border-slate-200"
+                  type="text"
+                  required
+                  value={studentName}
+                  onChange={(e) => setStudentName(e.target.value)}
+                  placeholder="Nguyễn Minh Khôi"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 font-semibold"
                 />
               </div>
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  studentUid Firebase (tùy chọn — tự động gắn khi HS liên kết)
+                  Email học sinh (bắt buộc — khóa đồng bộ 3 nền tảng) *
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={studentEmail}
+                  onChange={(e) => setStudentEmail(e.target.value)}
+                  placeholder="hocsinh@gmail.com"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">
+                  studentUid Firebase (tùy chọn — tự động liên kết theo Email)
                 </label>
                 <input
                   type="text"
                   value={studentUidInput}
                   onChange={(e) => setStudentUidInput(e.target.value)}
-                  placeholder="UID tài khoản đăng nhập của học sinh"
+                  placeholder="Để trống để hệ thống tự tìm & liên kết theo Email"
                   className="w-full p-2.5 rounded-xl border border-slate-200 font-mono"
                 />
               </div>
@@ -766,13 +1181,21 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
                   disabled={isSaving}
                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold"
                 >
-                  {isSaving ? 'Đang lưu...' : 'Lưu vào dbHub'}
+                  {isSaving ? 'Đang lưu...' : 'Lưu & Đồng bộ Hub'}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* AI Personalized Learning Path Modal */}
+      <AiLearningPathModal
+        isOpen={!!aiPathTarget}
+        target={aiPathTarget}
+        onClose={() => setAiPathTarget(null)}
+        onPathSaved={onLearningPathSaved}
+      />
 
       {/* Confirm Delete Class */}
       <ConfirmDialog

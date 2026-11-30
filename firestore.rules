@@ -1533,9 +1533,11 @@ service cloud.firestore {
           'id', 'classCode', 'stt', 'studentName', 'xp', 'updatedAt', 'serverUpdatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'classId', 'classCode', 'className', 'stt',
-          'studentUid', 'studentId', 'studentName', 'studentEmail',
-          'ownerId', 'teacherId', 'xp', 'badges', 'testResults',
+          'id', 'classId', 'classCode', 'className', 'stt', 'studentCode',
+          'studentUid', 'studentId', 'studentName', 'fullName', 'studentEmail',
+          'status', 'syncStatus', 'ownerId', 'teacherId',
+          'xp', 'playgroundCount', 'playgroundScore', 'wrongTopics',
+          'badges', 'testResults', 'aiLearningPath', 'mergedFromIds',
           'joinedAt', 'updatedAt', 'serverCreatedAt', 'serverUpdatedAt'
         ])
         && isValidId(data.id)
@@ -1543,19 +1545,37 @@ service cloud.firestore {
         && isValidExamCode(data.classCode)
         && (!('className' in data) || (data.className is string && data.className.size() <= 120))
         && data.stt is number && data.stt >= 1 && data.stt <= 9999
+        && (!('studentCode' in data) || (data.studentCode is string && data.studentCode.size() <= 64))
         && (!('studentUid' in data) || (data.studentUid is string && data.studentUid.size() <= 128))
         && (!('studentId' in data) || (data.studentId is string && data.studentId.size() <= 128))
         && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 150
+        && (!('fullName' in data) || (data.fullName is string && data.fullName.size() <= 150))
         && (!('studentEmail' in data) || (data.studentEmail is string && data.studentEmail.size() <= 200))
+        && (!('status' in data) || (data.status in ['synced', 'pending_registration']))
+        && (!('syncStatus' in data) || (data.syncStatus in ['synced', 'pending_registration']))
         && (!('ownerId' in data) || isValidId(data.ownerId))
         && (!('teacherId' in data) || isValidId(data.teacherId))
         && data.xp is number && data.xp >= 0 && data.xp <= 10000000
+        && (!('playgroundCount' in data) || (data.playgroundCount is number && data.playgroundCount >= 0 && data.playgroundCount <= 1000000))
+        && (!('playgroundScore' in data) || (data.playgroundScore is number && data.playgroundScore >= 0 && data.playgroundScore <= 10000000))
+        && (!('wrongTopics' in data) || (data.wrongTopics is list && data.wrongTopics.size() <= 100))
         && (!('badges' in data) || (data.badges is list && data.badges.size() <= 100))
         && (!('testResults' in data) || (data.testResults is list && data.testResults.size() <= 500))
+        && (!('aiLearningPath' in data) || data.aiLearningPath is map)
+        && (!('mergedFromIds' in data) || (data.mergedFromIds is list && data.mergedFromIds.size() <= 50))
         && (!('joinedAt' in data) || (data.joinedAt is string && data.joinedAt.size() <= 64))
         && data.updatedAt is string && data.updatedAt.size() <= 64
         && (!('serverCreatedAt' in data) || data.serverCreatedAt is timestamp)
         && data.serverUpdatedAt is timestamp;
+    }
+
+    function isStudentEmailMatch(data) {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && ('studentEmail' in data)
+        && data.studentEmail is string
+        && data.studentEmail.size() > 0
+        && data.studentEmail.lower() == request.auth.token.email.lower();
     }
 
     match /hub_classes/{classId} {
@@ -1595,11 +1615,13 @@ service cloud.firestore {
         isAdmin()
         || (isActiveTeacher() && existing().ownerId == request.auth.uid)
         || existing().studentUid == request.auth.uid
+        || isStudentEmailMatch(existing())
       );
       allow list: if isSignedIn() && (
         isAdmin()
         || (isActiveTeacher() && resource.data.ownerId == request.auth.uid)
         || resource.data.studentUid == request.auth.uid
+        || isStudentEmailMatch(resource.data)
       );
       allow create: if isValidId(profileId)
         && isSignedIn()
@@ -1622,8 +1644,11 @@ service cloud.firestore {
           (
             (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'classId', 'className', 'studentUid', 'studentId', 'studentName',
-              'studentEmail', 'xp', 'badges', 'testResults', 'updatedAt', 'serverUpdatedAt'
+              'classId', 'className', 'studentCode', 'studentUid', 'studentId',
+              'studentName', 'fullName', 'studentEmail', 'status', 'syncStatus',
+              'ownerId', 'teacherId', 'xp', 'playgroundCount', 'playgroundScore',
+              'wrongTopics', 'badges', 'testResults', 'aiLearningPath', 'mergedFromIds',
+              'updatedAt', 'serverUpdatedAt'
             ])
           )
           || (
@@ -1632,7 +1657,23 @@ service cloud.firestore {
             && incoming().studentUid == existing().studentUid
             && incoming().xp >= existing().xp
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'testResults', 'xp', 'badges', 'updatedAt', 'serverUpdatedAt'
+              'testResults', 'xp', 'playgroundCount', 'playgroundScore',
+              'wrongTopics', 'badges', 'aiLearningPath', 'studentEmail',
+              'status', 'syncStatus', 'updatedAt', 'serverUpdatedAt'
+            ])
+          )
+          || (
+            isActiveStudent()
+            && isStudentEmailMatch(existing())
+            && (!('studentUid' in existing()) || existing().studentUid == '' || existing().studentUid == request.auth.uid)
+            && incoming().studentUid == request.auth.uid
+            && incoming().studentId == request.auth.uid
+            && incoming().xp >= existing().xp
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'studentUid', 'studentId', 'status', 'syncStatus',
+              'testResults', 'xp', 'playgroundCount', 'playgroundScore',
+              'wrongTopics', 'badges', 'aiLearningPath', 'mergedFromIds',
+              'updatedAt', 'serverUpdatedAt'
             ])
           )
         );

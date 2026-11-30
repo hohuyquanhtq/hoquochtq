@@ -43,6 +43,7 @@ import {
   isDefaultSuperAdminEmail,
   isSuperAdminRole,
 } from '../constants/superAdmin';
+import { reconcileHubProfilesByEmailOnAuth } from './hubService';
 
 export {
   DEFAULT_SUPER_ADMIN_EMAILS,
@@ -1384,6 +1385,13 @@ export async function loginWithEmailPassword(
       };
     }
 
+    // Auto-claim any pending_registration profiles & merge duplicates by normalized email (zero password changes)
+    await reconcileHubProfilesByEmailOnAuth({
+      uid: cred.user.uid,
+      email: cleanEmail,
+      displayName: profile.name,
+    }).catch(() => {});
+
     return { success: true, user: profile };
   } catch (err) {
     if (err instanceof ProfileAccessError) {
@@ -1505,6 +1513,13 @@ export async function registerStudentAccount(
       className: input.className?.trim(),
       classCode: input.classCode?.trim(),
     });
+
+    // Auto-claim any pending_registration profiles imported via Excel for this exact normalized email
+    await reconcileHubProfilesByEmailOnAuth({
+      uid: cred.user.uid,
+      email: cleanEmail,
+      displayName: cleanName,
+    }).catch(() => {});
 
     return {
       success: true,

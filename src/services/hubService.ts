@@ -13,6 +13,7 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  db,
   getActiveHubDb,
   hubInitError,
   stripUndefinedDeep,
@@ -20,14 +21,17 @@ import {
   OperationType,
 } from './firebase';
 import {
+  AiLearningPathRecord,
   Classroom,
   ClassEnrollment,
+  HubAccountSyncStatus,
   HubBadge,
   HubLearningProfile,
   HubTestResult,
   StudentSubmission,
 } from '../types';
 import { normalizeExamCode } from '../utils/urlHelper';
+import type { ParsedRosterRow } from './classRosterExcelService';
 
 export const HUB_CLASSES_COLLECTION = 'hub_classes';
 export const HUB_LEARNING_PROFILES_COLLECTION = 'hub_learning_profiles';
@@ -39,6 +43,35 @@ export interface HubSyncOutcome {
   stt?: number;
   xpEarned: number;
   error?: string;
+}
+
+export interface ExcelClassImportSummary {
+  totalProcessed: number;
+  syncedCount: number;
+  pendingCount: number;
+  mergedCount: number;
+  profiles: HubLearningProfile[];
+  errors: { rowNumber: number; email?: string; message: string }[];
+}
+
+export interface StudentEcosystemMetrics {
+  normalizedEmail: string;
+  syncStatus: HubAccountSyncStatus;
+  hqtestCount: number;
+  hqtestAvgScore: number | null;
+  playgroundCount: number;
+  playgroundScore: number;
+  totalXp: number;
+  badgeCount: number;
+  wrongTopics: string[];
+  combinedTestResults: HubTestResult[];
+  matchedSubmissions: StudentSubmission[];
+}
+
+export function normalizeHubEmail(raw?: string | null): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase();
 }
 
 function normalizeHubClassCode(raw?: string | null): string {
@@ -70,9 +103,14 @@ function parseSttNumber(raw: unknown, fallbackDocId?: string): number {
 
 function toIsoStringSafe(raw: unknown, fallbackIso: string): string {
   if (typeof raw === 'string' && raw.trim()) return raw;
-  if (raw && typeof raw === 'object' && 'toDate' in raw && typeof (raw as { toDate?: unknown }).toDate === 'function') {
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    'toDate' in raw &&
+    typeof (raw as { toDate?: unknown }).toDate === 'function'
+  ) {
     try {
-      return ((raw as { toDate: () => Date }).toDate()).toISOString();
+      return (raw as { toDate: () => Date }).toDate().toISOString();
     } catch {
       return fallbackIso;
     }
@@ -98,22 +136,60 @@ export function sortHubProfilesByStt<T extends { stt?: number; studentName?: str
   });
 }
 
-function mapDocToHubClassroom(docId: string, raw: Record<string, unknown>, fallbackOwnerId: string): Classroom {
+function dedupeHubTestResults(lists: Array<HubTestResult[] | undefined>): HubTestResult[] {
+  const map = new Map<string, HubTestResult>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item) continue;
+      const key = item.submissionId || item.id || `${item.source}_${item.examCode}_${item.submittedAt}`;
+      if (!map.has(key)) {
+        map.set(key, item);
+      }
+    }
+  }
+  return Array.from(map.values())
+    .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime())
+    .slice(0, 500);
+}
+
+function dedupeHubBadges(lists: Array<HubBadge[] | undefined>): HubBadge[] {
+  const map = new Map<string, HubBadge>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const b of list) {
+      if (!b || !b.id) continue;
+      if (!map.has(b.id)) map.set(b.id, b);
+    }
+  }
+  return Array.from(map.values()).slice(0, 100);
+}
+
+function dedupeStrings(lists: Array<string[] | undefined>, max = 100): string[] {
+  const set = new Set<string>();
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const s of list) {
+      if (typeof s === 'string' && s.trim()) set.add(s.trim().slice(0, 140));
+    }
+  }
+  return Array.from(set).slice(0, max);
+}
+
+function mapDocToHubClassroom(
+  docId: string,
+  raw: Record<string, unknown>,
+  fallbackOwnerId: string
+): Classroom {
   const nowIso = new Date().toISOString();
-  const classCode = normalizeHubClassCode(
-    String(raw.classCode || raw.code || docId)
-  );
+  const classCode = normalizeHubClassCode(String(raw.classCode || raw.code || docId));
   const assignedRaw = Array.isArray(raw.assignedExamCodes)
     ? raw.assignedExamCodes
     : Array.isArray(raw.examCodes)
     ? raw.examCodes
     : [];
   const assignedExamCodes = Array.from(
-    new Set(
-      assignedRaw
-        .map((c) => normalizeExamCode(String(c || '')))
-        .filter(Boolean)
-    )
+    new Set(assignedRaw.map((c) => normalizeExamCode(String(c || ''))).filter(Boolean))
   ).slice(0, 100);
 
   return {
@@ -147,8 +223,25 @@ function mapDocToHubLearningProfile(docId: string, raw: Record<string, unknown>)
       ? raw.studentUid.trim()
       : typeof raw.uid === 'string' && raw.uid.trim()
       ? raw.uid.trim()
-      : typeof raw.studentId === 'string' && raw.studentId.trim()
+      : typeof raw.studentId === 'string' &&
+        raw.studentId.trim() &&
+        raw.studentId.trim() !== docId
       ? raw.studentId.trim()
+      : undefined;
+
+  const studentEmail = normalizeHubEmail(
+    typeof raw.studentEmail === 'string'
+      ? raw.studentEmail
+      : typeof raw.email === 'string'
+      ? raw.email
+      : ''
+  );
+
+  const studentCode =
+    typeof raw.studentCode === 'string' && raw.studentCode.trim()
+      ? raw.studentCode.trim().toUpperCase()
+      : classCode && stt > 0
+      ? `${classCode}_${String(stt).padStart(2, '0')}`
       : undefined;
 
   const rawTestResults = Array.isArray(raw.testResults) ? raw.testResults : [];
@@ -165,6 +258,15 @@ function mapDocToHubLearningProfile(docId: string, raw: Record<string, unknown>)
       xpEarned: typeof item.xpEarned === 'number' ? item.xpEarned : 0,
       durationSeconds: typeof item.durationSeconds === 'number' ? item.durationSeconds : undefined,
       source: item.source === 'playground' ? 'playground' : 'exam_bank',
+      studentEmail: normalizeHubEmail(
+        typeof item.studentEmail === 'string' ? item.studentEmail : studentEmail
+      ) || undefined,
+      studentUid: typeof item.studentUid === 'string' ? item.studentUid : studentUid,
+      studentCode: typeof item.studentCode === 'string' ? item.studentCode : studentCode,
+      wrongCount: typeof item.wrongCount === 'number' ? item.wrongCount : undefined,
+      wrongTopics: Array.isArray(item.wrongTopics)
+        ? item.wrongTopics.filter((x): x is string => typeof x === 'string')
+        : undefined,
       badgeId: typeof item.badgeId === 'string' ? item.badgeId : undefined,
       badgeName: typeof item.badgeName === 'string' ? item.badgeName : undefined,
       submittedAt: toIsoStringSafe(item.submittedAt || item.createdAt, nowIso),
@@ -182,29 +284,75 @@ function mapDocToHubLearningProfile(docId: string, raw: Record<string, unknown>)
       source: item.source === 'exam_bank' ? 'exam_bank' : 'playground',
     }));
 
+  const playgroundTests = testResults.filter((tr) => tr.source === 'playground');
+  const storedPlaygroundCount =
+    typeof raw.playgroundCount === 'number' && Number.isFinite(raw.playgroundCount)
+      ? Math.max(0, Math.floor(raw.playgroundCount))
+      : 0;
+  const playgroundCount = Math.max(storedPlaygroundCount, playgroundTests.length);
+
+  const playgroundScoreFromTests = playgroundTests.reduce(
+    (sum, item) => sum + (typeof item.score === 'number' ? item.score : 0),
+    0
+  );
+  const storedPlaygroundScore =
+    typeof raw.playgroundScore === 'number' && Number.isFinite(raw.playgroundScore)
+      ? Math.max(0, raw.playgroundScore)
+      : 0;
+  const playgroundScore = Number(Math.max(storedPlaygroundScore, playgroundScoreFromTests).toFixed(2));
+
+  const explicitStatus =
+    raw.syncStatus === 'synced' || raw.status === 'synced'
+      ? 'synced'
+      : raw.syncStatus === 'pending_registration' || raw.status === 'pending_registration'
+      ? 'pending_registration'
+      : undefined;
+  const syncStatus: HubAccountSyncStatus = studentUid
+    ? 'synced'
+    : explicitStatus || 'pending_registration';
+
+  const resolvedName = String(
+    raw.studentName || raw.fullName || raw.name || `Học sinh #${stt || docId}`
+  );
+
+  const wrongTopics = Array.isArray(raw.wrongTopics)
+    ? raw.wrongTopics.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : [];
+
+  const aiLearningPath =
+    raw.aiLearningPath && typeof raw.aiLearningPath === 'object'
+      ? (raw.aiLearningPath as AiLearningPathRecord)
+      : undefined;
+
+  const mergedFromIds = Array.isArray(raw.mergedFromIds)
+    ? raw.mergedFromIds.filter((x): x is string => typeof x === 'string')
+    : undefined;
+
   return {
     id: docId,
     classId: typeof raw.classId === 'string' ? raw.classId : undefined,
     classCode,
     className:
-      typeof raw.className === 'string' && raw.className.trim()
-        ? raw.className.trim()
-        : classCode,
+      typeof raw.className === 'string' && raw.className.trim() ? raw.className.trim() : classCode,
     stt,
+    studentCode,
     studentUid,
     studentId: studentUid || docId,
-    studentName: String(raw.studentName || raw.fullName || raw.name || `Học sinh #${stt || docId}`),
-    studentEmail:
-      typeof raw.studentEmail === 'string'
-        ? raw.studentEmail
-        : typeof raw.email === 'string'
-        ? raw.email
-        : '',
+    studentName: resolvedName,
+    fullName: resolvedName,
+    studentEmail,
+    status: syncStatus,
+    syncStatus,
     ownerId: typeof raw.ownerId === 'string' ? raw.ownerId : undefined,
     teacherId: typeof raw.teacherId === 'string' ? raw.teacherId : undefined,
     xp: typeof raw.xp === 'number' && Number.isFinite(raw.xp) ? raw.xp : Number(raw.xp || 0) || 0,
+    playgroundCount,
+    playgroundScore,
+    wrongTopics,
     badges,
     testResults,
+    aiLearningPath,
+    mergedFromIds,
     joinedAt: toIsoStringSafe(raw.joinedAt || raw.createdAt || raw.serverCreatedAt, nowIso),
     updatedAt: toIsoStringSafe(raw.updatedAt || raw.serverUpdatedAt, nowIso),
   };
@@ -223,6 +371,10 @@ export function mapHubProfileToEnrollment(
       ? buildHubProfileDocId(profile.classCode, profile.stt)
       : profile.id;
 
+  const syncStatus: HubAccountSyncStatus = profile.studentUid
+    ? 'synced'
+    : profile.syncStatus || profile.status || 'pending_registration';
+
   return {
     id: canonicalDocId,
     classId: resolvedClassId,
@@ -232,16 +384,131 @@ export function mapHubProfileToEnrollment(
     teacherName: resolvedTeacherName,
     studentId: profile.studentUid || profile.studentId || canonicalDocId,
     studentUid: profile.studentUid,
+    studentCode:
+      profile.studentCode ||
+      (profile.classCode && profile.stt > 0
+        ? `${profile.classCode}_${String(profile.stt).padStart(2, '0')}`
+        : undefined),
     studentName: profile.studentName,
-    studentEmail: profile.studentEmail || '',
+    studentEmail: normalizeHubEmail(profile.studentEmail),
     studentClassName: resolvedClassName,
+    syncStatus,
     stt: profile.stt,
     xp: profile.xp,
+    playgroundCount: profile.playgroundCount ?? 0,
+    playgroundScore: profile.playgroundScore ?? 0,
+    wrongTopics: profile.wrongTopics || [],
     badges: profile.badges || [],
     testResults: profile.testResults || [],
+    aiLearningPath: profile.aiLearningPath,
     hubProfileDocId: canonicalDocId,
     source: 'hub',
     joinedAt: profile.joinedAt || new Date().toISOString(),
+  };
+}
+
+/**
+ * Computes unified 3-platform learning metrics for a student, prioritizing normalized email
+ * matching (`studentEmail == email`) with cross-matching on `studentUid` and `studentCode`.
+ */
+export function computeStudentEcosystemMetrics(
+  enrollment: Pick<
+    ClassEnrollment,
+    | 'studentEmail'
+    | 'studentUid'
+    | 'studentId'
+    | 'studentCode'
+    | 'studentName'
+    | 'syncStatus'
+    | 'xp'
+    | 'playgroundCount'
+    | 'playgroundScore'
+    | 'wrongTopics'
+    | 'badges'
+    | 'testResults'
+  >,
+  submissions: StudentSubmission[] = []
+): StudentEcosystemMetrics {
+  const normalizedEmail = normalizeHubEmail(enrollment.studentEmail);
+  const syncStatus: HubAccountSyncStatus = enrollment.studentUid
+    ? 'synced'
+    : enrollment.syncStatus || 'pending_registration';
+
+  const matchedSubmissions = submissions.filter((sub) => {
+    const subEmail = normalizeHubEmail(
+      (sub as StudentSubmission & { studentEmail?: string }).studentEmail
+    );
+    if (normalizedEmail && subEmail && subEmail === normalizedEmail) return true;
+    if (enrollment.studentUid && sub.studentId === enrollment.studentUid) return true;
+    if (enrollment.studentId && sub.studentId === enrollment.studentId) return true;
+    if (
+      enrollment.studentCode &&
+      sub.studentClass &&
+      sub.studentClass.toUpperCase().includes(enrollment.studentCode.toUpperCase())
+    ) {
+      return true;
+    }
+    return false;
+  });
+
+  const submissionAsHubTests: HubTestResult[] = matchedSubmissions.map((sub) => ({
+    id: sub.id,
+    submissionId: sub.id,
+    examId: sub.examId,
+    examCode: sub.examCode,
+    examTitle: sub.examTitle,
+    score: Number((sub.totalScore ?? 0).toFixed(2)),
+    maxScore: sub.maxPossibleScore || 10,
+    xpEarned: calculateExamXpReward(sub.totalScore ?? 0, sub.maxPossibleScore || 10),
+    durationSeconds: sub.durationSeconds,
+    source: 'exam_bank',
+    studentEmail: normalizedEmail || undefined,
+    studentUid: enrollment.studentUid,
+    studentCode: enrollment.studentCode,
+    wrongCount: sub.wrongQuestionsCount,
+    submittedAt: sub.submittedAt,
+  }));
+
+  const combinedTestResults = dedupeHubTestResults([enrollment.testResults, submissionAsHubTests]);
+  const hqtestResults = combinedTestResults.filter((tr) => tr.source !== 'playground');
+  const playgroundResults = combinedTestResults.filter((tr) => tr.source === 'playground');
+
+  const hqtestCount = hqtestResults.length;
+  const hqtestAvgScore =
+    hqtestCount > 0
+      ? Number(
+          (
+            hqtestResults.reduce((sum, item) => sum + (item.score || 0), 0) / hqtestCount
+          ).toFixed(2)
+        )
+      : null;
+
+  const playgroundCount = Math.max(enrollment.playgroundCount ?? 0, playgroundResults.length);
+  const playgroundScoreFromTests = playgroundResults.reduce((sum, item) => sum + (item.score || 0), 0);
+  const playgroundScore = Number(
+    Math.max(enrollment.playgroundScore ?? 0, playgroundScoreFromTests).toFixed(2)
+  );
+
+  const wrongTopics = dedupeStrings([
+    enrollment.wrongTopics,
+    ...combinedTestResults.map((tr) => tr.wrongTopics),
+    hqtestResults
+      .filter((tr) => typeof tr.score === 'number' && tr.score < 7 && tr.examTitle)
+      .map((tr) => `${tr.examTitle} (${tr.score.toFixed(1)}đ)`),
+  ]);
+
+  return {
+    normalizedEmail,
+    syncStatus,
+    hqtestCount,
+    hqtestAvgScore,
+    playgroundCount,
+    playgroundScore,
+    totalXp: enrollment.xp ?? 0,
+    badgeCount: Array.isArray(enrollment.badges) ? enrollment.badges.length : 0,
+    wrongTopics,
+    combinedTestResults,
+    matchedSubmissions,
   };
 }
 
@@ -276,7 +543,6 @@ export async function fetchHubClassesByOwner(
     logHubFirestoreWarning(err, OperationType.LIST, HUB_CLASSES_COLLECTION);
   }
 
-  // Optional secondary match by teacherId / ownerEmail if no results matched ownerId
   if (classMap.size === 0) {
     try {
       const altSnap = await getDocs(query(classesCol, where('teacherId', '==', ownerId)));
@@ -292,7 +558,7 @@ export async function fetchHubClassesByOwner(
   if (classMap.size === 0 && teacherEmail && teacherEmail.trim()) {
     try {
       const emailSnap = await getDocs(
-        query(classesCol, where('ownerEmail', '==', teacherEmail.trim().toLowerCase()))
+        query(classesCol, where('ownerEmail', '==', normalizeHubEmail(teacherEmail)))
       );
       emailSnap.docs.forEach((d) => {
         const mapped = mapDocToHubClassroom(d.id, d.data() as Record<string, unknown>, ownerId);
@@ -321,7 +587,6 @@ export async function fetchHubLearningProfilesByClassCodes(
   const profilesCol = collection(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION);
   const profileMap = new Map<string, HubLearningProfile>();
 
-  // Prefer ownerId-scoped query first so non-admin teachers satisfy firestore.rules list constraints
   if (ownerId) {
     try {
       const snap = await getDocs(query(profilesCol, where('ownerId', '==', ownerId)));
@@ -336,7 +601,6 @@ export async function fetchHubLearningProfilesByClassCodes(
     }
   }
 
-  // Query by classCode chunks if no ownerId or if external hub profiles lack ownerId
   if (!ownerId || (normalizedCodes.length > 0 && profileMap.size === 0)) {
     const chunks: string[][] = [];
     for (let i = 0; i < normalizedCodes.length; i += 10) {
@@ -356,13 +620,12 @@ export async function fetchHubLearningProfilesByClassCodes(
             profileMap.set(d.id, mapped);
           });
         } catch {
-          // Ignore secondary fallback permission errors for non-admin teachers
+          // Ignore secondary fallback permission errors
         }
       })
     );
   }
 
-  // Always sort ascending by `stt`
   return sortHubProfilesByStt(Array.from(profileMap.values()));
 }
 
@@ -385,7 +648,7 @@ export async function syncClassroomToHub(
         id: docId,
         ownerId,
         teacherId: ownerId,
-        ...(ownerEmail ? { ownerEmail: ownerEmail.trim().toLowerCase() } : {}),
+        ...(ownerEmail ? { ownerEmail: normalizeHubEmail(ownerEmail) } : {}),
         teacherName: (cls.teacherName || 'Giáo viên').slice(0, 150),
         ...(cls.school ? { school: cls.school.slice(0, 200) } : {}),
         className: cls.className.trim().slice(0, 120),
@@ -424,11 +687,106 @@ export async function deleteClassroomFromHub(cls: Classroom): Promise<boolean> {
   return deleted;
 }
 
+/**
+ * Discovers any existing registered `uid` and existing `hub_learning_profiles` records
+ * matching a normalized email across the ecosystem.
+ * NEVER creates an Auth account and NEVER modifies/overwrites any password.
+ */
+async function lookupExistingAccountByNormalizedEmail(
+  normalizedEmail: string,
+  ownerId?: string
+): Promise<{
+  canonicalUid?: string;
+  matchingProfiles: HubLearningProfile[];
+}> {
+  if (!normalizedEmail) return { matchingProfiles: [] };
+
+  const activeHubDb = getActiveHubDb();
+  const matchingProfilesMap = new Map<string, HubLearningProfile>();
+  let canonicalUid: string | undefined;
+
+  // 1. Check hub_learning_profiles owned by this teacher (or globally when permitted)
+  const hubCol = collection(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION);
+  try {
+    const emailQuery = ownerId
+      ? query(hubCol, where('ownerId', '==', ownerId), where('studentEmail', '==', normalizedEmail))
+      : query(hubCol, where('studentEmail', '==', normalizedEmail));
+    const snap = await getDocs(emailQuery);
+    snap.docs.forEach((d) => {
+      const mapped = mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>);
+      matchingProfilesMap.set(d.id, mapped);
+      if (!canonicalUid && mapped.studentUid) {
+        canonicalUid = mapped.studentUid;
+      }
+    });
+  } catch {
+    // Fallback: list owner's profiles and filter in memory if composite index is absent
+    if (ownerId) {
+      try {
+        const ownerSnap = await getDocs(query(hubCol, where('ownerId', '==', ownerId)));
+        ownerSnap.docs.forEach((d) => {
+          const mapped = mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>);
+          if (normalizeHubEmail(mapped.studentEmail) === normalizedEmail) {
+            matchingProfilesMap.set(d.id, mapped);
+            if (!canonicalUid && mapped.studentUid) {
+              canonicalUid = mapped.studentUid;
+            }
+          }
+        });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 2. Check classEnrollments owned by this teacher to discover already-registered student UIDs
+  if (!canonicalUid && ownerId) {
+    try {
+      const enSnap = await getDocs(
+        query(collection(db, 'classEnrollments'), where('teacherId', '==', ownerId))
+      );
+      enSnap.docs.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        if (normalizeHubEmail(String(data.studentEmail || '')) === normalizedEmail) {
+          const candidate = String(data.studentId || '');
+          if (candidate && candidate.length >= 10 && !canonicalUid) {
+            canonicalUid = candidate;
+          }
+        }
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Best-effort check on `users` collection by normalized email (succeeds for Super Admin / shared Hub rules)
+  if (!canonicalUid) {
+    try {
+      const userSnap = await getDocs(
+        query(collection(db, 'users'), where('email', '==', normalizedEmail))
+      );
+      const firstUser = userSnap.docs[0];
+      if (firstUser) {
+        const raw = firstUser.data() as Record<string, unknown>;
+        canonicalUid = String(raw.uid || firstUser.id);
+      }
+    } catch {
+      // Non-admin teachers cannot list `users`; safely skipped without error
+    }
+  }
+
+  return {
+    canonicalUid,
+    matchingProfiles: Array.from(matchingProfilesMap.values()),
+  };
+}
+
 export async function saveHubStudentProfile(params: {
   classCode: string;
   classId?: string;
   className?: string;
   stt: number;
+  studentCode?: string;
   studentName: string;
   studentEmail?: string;
   studentUid?: string;
@@ -438,49 +796,222 @@ export async function saveHubStudentProfile(params: {
   const stt = parseSttNumber(params.stt);
   const docId = buildHubProfileDocId(normalizedCode, stt);
   const nowIso = new Date().toISOString();
-  const ref = doc(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION, docId);
+  const activeHubDb = getActiveHubDb();
+  const ref = doc(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION, docId);
+  const normalizedEmail = normalizeHubEmail(params.studentEmail);
+  const resolvedStudentCode =
+    params.studentCode?.trim().toUpperCase() || `${normalizedCode}_${String(stt).padStart(2, '0')}`;
 
   try {
     const existingSnap = await getDoc(ref).catch(() => null);
     const existingData = existingSnap?.exists()
-      ? (existingSnap.data() as Record<string, unknown>)
+      ? mapDocToHubLearningProfile(docId, existingSnap.data() as Record<string, unknown>)
       : null;
 
+    // Single Account Sync by normalized email (NEVER generates or overwrites passwords)
+    const lookup = normalizedEmail
+      ? await lookupExistingAccountByNormalizedEmail(normalizedEmail, params.ownerId)
+      : { canonicalUid: undefined, matchingProfiles: [] as HubLearningProfile[] };
+
+    const sameClassDuplicates = lookup.matchingProfiles.filter(
+      (p) => normalizeHubClassCode(p.classCode) === normalizedCode && p.id !== docId
+    );
+    const resolvedUid =
+      params.studentUid?.trim() ||
+      lookup.canonicalUid ||
+      existingData?.studentUid ||
+      sameClassDuplicates.find((p) => p.studentUid)?.studentUid;
+
+    const syncStatus: HubAccountSyncStatus = resolvedUid ? 'synced' : 'pending_registration';
+
+    const allToMerge = [
+      ...(existingData ? [existingData] : []),
+      ...sameClassDuplicates,
+    ];
+    const mergedTestResults = dedupeHubTestResults(allToMerge.map((p) => p.testResults));
+    const mergedBadges = dedupeHubBadges(allToMerge.map((p) => p.badges));
+    const mergedWrongTopics = dedupeStrings(allToMerge.map((p) => p.wrongTopics));
+    const mergedXp = allToMerge.reduce((max, p) => Math.max(max, p.xp || 0), 0);
+    const mergedPlaygroundCount = Math.max(
+      allToMerge.reduce((max, p) => Math.max(max, p.playgroundCount || 0), 0),
+      mergedTestResults.filter((tr) => tr.source === 'playground').length
+    );
+    const mergedPlaygroundScore = Number(
+      Math.max(
+        allToMerge.reduce((max, p) => Math.max(max, p.playgroundScore || 0), 0),
+        mergedTestResults
+          .filter((tr) => tr.source === 'playground')
+          .reduce((sum, tr) => sum + (tr.score || 0), 0)
+      ).toFixed(2)
+    );
+    const mergedFromIds = dedupeStrings(
+      [existingData?.mergedFromIds, sameClassDuplicates.map((p) => p.id)],
+      50
+    );
+
+    const cleanName = params.studentName.trim().slice(0, 150);
     const payload = stripUndefinedDeep({
       id: docId,
       classId: params.classId || normalizedCode,
       classCode: normalizedCode,
       className: (params.className || normalizedCode).slice(0, 120),
       stt,
-      studentName: params.studentName.trim().slice(0, 150),
-      ...(params.studentEmail?.trim()
-        ? { studentEmail: params.studentEmail.trim().toLowerCase().slice(0, 200) }
-        : {}),
-      ...(params.studentUid?.trim()
+      studentCode: resolvedStudentCode.slice(0, 64),
+      studentName: cleanName,
+      fullName: cleanName,
+      ...(normalizedEmail ? { studentEmail: normalizedEmail.slice(0, 200) } : {}),
+      ...(resolvedUid
         ? {
-            studentUid: params.studentUid.trim().slice(0, 128),
-            studentId: params.studentUid.trim().slice(0, 128),
+            studentUid: resolvedUid.slice(0, 128),
+            studentId: resolvedUid.slice(0, 128),
           }
         : {}),
+      status: syncStatus,
+      syncStatus,
       ownerId: params.ownerId,
       teacherId: params.ownerId,
-      xp: typeof existingData?.xp === 'number' ? existingData.xp : 0,
-      badges: Array.isArray(existingData?.badges) ? existingData.badges : [],
-      testResults: Array.isArray(existingData?.testResults) ? existingData.testResults : [],
-      joinedAt:
-        typeof existingData?.joinedAt === 'string' && existingData.joinedAt
-          ? existingData.joinedAt
-          : nowIso,
+      xp: mergedXp,
+      playgroundCount: mergedPlaygroundCount,
+      playgroundScore: mergedPlaygroundScore,
+      wrongTopics: mergedWrongTopics,
+      badges: mergedBadges,
+      testResults: mergedTestResults,
+      ...(mergedFromIds.length > 0 ? { mergedFromIds } : {}),
+      joinedAt: existingData?.joinedAt || nowIso,
       updatedAt: nowIso,
       serverUpdatedAt: serverTimestamp(),
-      ...(existingData?.serverCreatedAt ? {} : { serverCreatedAt: serverTimestamp() }),
+      ...(existingSnap?.exists() && existingSnap.data()?.serverCreatedAt
+        ? {}
+        : { serverCreatedAt: serverTimestamp() }),
     });
 
     await setDoc(ref, payload, { merge: true });
+
+    // Clean up duplicate records in the same class sharing the same normalized email
+    for (const dup of sameClassDuplicates) {
+      await deleteDoc(doc(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION, dup.id)).catch(() => {});
+    }
+
     return mapDocToHubLearningProfile(docId, payload as unknown as Record<string, unknown>);
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `${HUB_LEARNING_PROFILES_COLLECTION}/${docId}`);
   }
+}
+
+/**
+ * Standardized Excel Class Roster Import -> Single Account Sync by normalized email.
+ * - NEVER creates random passwords or calls createUserWithEmailAndPassword.
+ * - Case 1 (Email exists on any platform): Links to existing UID, updates class metadata,
+ *   merges any duplicates into 1 canonical record, marks status = 'synced' ("Đã đồng bộ tài khoản").
+ * - Case 2 (Email not registered yet): Saves pending profile with status = 'pending_registration'
+ *   so the student automatically claims it upon registering with that email on any platform.
+ */
+export async function importClassRosterFromExcelToHub(params: {
+  classroom: Classroom;
+  rows: ParsedRosterRow[];
+  ownerId: string;
+}): Promise<ExcelClassImportSummary> {
+  const { classroom, rows, ownerId } = params;
+  const normalizedClassCode = normalizeHubClassCode(classroom.classCode);
+  const savedProfiles: HubLearningProfile[] = [];
+  const errors: ExcelClassImportSummary['errors'] = [];
+  let syncedCount = 0;
+  let pendingCount = 0;
+  let mergedCount = 0;
+
+  // Preload teacher's existing profiles & enrollments once for fast in-memory email reconciliation
+  const existingOwnerProfiles = await fetchHubLearningProfilesByClassCodes([], ownerId).catch(
+    () => [] as HubLearningProfile[]
+  );
+  const emailToUidCache = new Map<string, string>();
+  existingOwnerProfiles.forEach((p) => {
+    const email = normalizeHubEmail(p.studentEmail);
+    if (email && p.studentUid && !emailToUidCache.has(email)) {
+      emailToUidCache.set(email, p.studentUid);
+    }
+  });
+
+  // Also check teacher's local classEnrollments for already-registered student UIDs
+  try {
+    const enSnap = await getDocs(
+      query(collection(db, 'classEnrollments'), where('teacherId', '==', ownerId))
+    );
+    enSnap.docs.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const email = normalizeHubEmail(String(data.studentEmail || ''));
+      const uid = String(data.studentId || '');
+      if (email && uid && uid.length >= 10 && !emailToUidCache.has(email)) {
+        emailToUidCache.set(email, uid);
+      }
+    });
+  } catch {
+    // ignore
+  }
+
+  // Best-effort preload from `users` for Super Admin / shared Hub permissions
+  try {
+    const usersSnap = await getDocs(collection(db, 'users'));
+    usersSnap.docs.forEach((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const email = normalizeHubEmail(String(data.email || ''));
+      const uid = String(data.uid || d.id);
+      if (email && uid && !emailToUidCache.has(email)) {
+        emailToUidCache.set(email, uid);
+      }
+    });
+  } catch {
+    // Non-admin teachers do not list `users`; safely ignored
+  }
+
+  for (const row of rows) {
+    const normalizedEmail = normalizeHubEmail(row.email);
+    try {
+      const knownUid = emailToUidCache.get(normalizedEmail);
+      const duplicateInClassBefore = existingOwnerProfiles.filter(
+        (p) =>
+          normalizeHubClassCode(p.classCode) === normalizedClassCode &&
+          normalizeHubEmail(p.studentEmail) === normalizedEmail &&
+          p.id !== buildHubProfileDocId(normalizedClassCode, row.stt)
+      );
+
+      const saved = await saveHubStudentProfile({
+        classCode: normalizedClassCode,
+        classId: classroom.id,
+        className: classroom.className,
+        stt: row.stt,
+        studentCode: row.studentCode,
+        studentName: row.fullName,
+        studentEmail: normalizedEmail,
+        studentUid: knownUid,
+        ownerId,
+      });
+
+      savedProfiles.push(saved);
+      if (saved.syncStatus === 'synced' || saved.studentUid) {
+        syncedCount += 1;
+      } else {
+        pendingCount += 1;
+      }
+      if (duplicateInClassBefore.length > 0 || (saved.mergedFromIds && saved.mergedFromIds.length > 0)) {
+        mergedCount += 1;
+      }
+    } catch (err) {
+      errors.push({
+        rowNumber: row.rowNumber,
+        email: normalizedEmail,
+        message: err instanceof Error ? err.message : 'Lỗi ghi hồ sơ lên dbHub.',
+      });
+    }
+  }
+
+  return {
+    totalProcessed: rows.length,
+    syncedCount,
+    pendingCount,
+    mergedCount,
+    profiles: sortHubProfilesByStt(savedProfiles),
+    errors,
+  };
 }
 
 export async function deleteHubStudentProfile(docId: string): Promise<boolean> {
@@ -495,54 +1026,191 @@ export async function deleteHubStudentProfile(docId: string): Promise<boolean> {
 }
 
 // ============================================================================
-// 2. STUDENT: LOOKUP & LINK PROFILE (${classCode}_${stt}) BY studentUid
+// 2. STUDENT: AUTO-CLAIM PENDING PROFILES & LOOKUP BY NORMALIZED EMAIL + UID
 // ============================================================================
 
 export async function fetchStudentHubProfilesByUid(
   studentUid: string,
   studentEmail?: string
 ): Promise<HubLearningProfile[]> {
-  if (hubInitError || !studentUid) return [];
+  if (hubInitError || (!studentUid && !studentEmail)) return [];
 
   const profilesCol = collection(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION);
   const found = new Map<string, HubLearningProfile>();
+  const normalizedEmail = normalizeHubEmail(studentEmail);
 
-  try {
-    const snap = await getDocs(query(profilesCol, where('studentUid', '==', studentUid)));
-    snap.docs.forEach((d) => {
-      found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
-    });
-  } catch (err) {
-    logHubFirestoreWarning(err, OperationType.LIST, HUB_LEARNING_PROFILES_COLLECTION);
+  // Query BOTH by normalized studentEmail (priority) AND by studentUid so cross-platform profiles always merge
+  const queries: Promise<void>[] = [];
+
+  if (normalizedEmail) {
+    queries.push(
+      getDocs(query(profilesCol, where('studentEmail', '==', normalizedEmail)))
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
+          });
+        })
+        .catch(() => {})
+    );
   }
 
-  if (found.size === 0) {
-    try {
-      const snapByStudentId = await getDocs(
-        query(profilesCol, where('studentId', '==', studentUid))
-      );
-      snapByStudentId.docs.forEach((d) => {
-        found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
-      });
-    } catch {
-      // ignore fallback error
-    }
+  if (studentUid) {
+    queries.push(
+      getDocs(query(profilesCol, where('studentUid', '==', studentUid)))
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
+          });
+        })
+        .catch((err) => {
+          logHubFirestoreWarning(err, OperationType.LIST, HUB_LEARNING_PROFILES_COLLECTION);
+        })
+    );
+
+    queries.push(
+      getDocs(query(profilesCol, where('studentId', '==', studentUid)))
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            if (!found.has(d.id)) {
+              found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
+            }
+          });
+        })
+        .catch(() => {})
+    );
   }
 
-  if (found.size === 0 && studentEmail && studentEmail.trim()) {
-    try {
-      const snapByEmail = await getDocs(
-        query(profilesCol, where('studentEmail', '==', studentEmail.trim().toLowerCase()))
-      );
-      snapByEmail.docs.forEach((d) => {
-        found.set(d.id, mapDocToHubLearningProfile(d.id, d.data() as Record<string, unknown>));
-      });
-    } catch {
-      // ignore fallback error
-    }
-  }
+  await Promise.all(queries);
 
   return sortHubProfilesByStt(Array.from(found.values()));
+}
+
+/**
+ * Automatic Single-Account Reconciliation invoked when a user signs in or registers on any platform.
+ * - Claims any `pending_registration` profiles whose `studentEmail == normalizedEmail` by binding `uid`.
+ * - Never creates duplicate profiles and never modifies Firebase Auth passwords.
+ */
+export async function reconcileHubProfilesByEmailOnAuth(params: {
+  uid: string;
+  email: string;
+  displayName?: string;
+}): Promise<{ claimedCount: number; mergedCount: number; profiles: HubLearningProfile[] }> {
+  const normalizedEmail = normalizeHubEmail(params.email);
+  if (hubInitError || !params.uid || !normalizedEmail) {
+    return { claimedCount: 0, mergedCount: 0, profiles: [] };
+  }
+
+  const activeHubDb = getActiveHubDb();
+  const allMatching = await fetchStudentHubProfilesByUid(params.uid, normalizedEmail).catch(
+    () => [] as HubLearningProfile[]
+  );
+  if (allMatching.length === 0) {
+    return { claimedCount: 0, mergedCount: 0, profiles: [] };
+  }
+
+  // Group by classCode to consolidate any duplicate records sharing the same email in one class
+  const byClass = new Map<string, HubLearningProfile[]>();
+  allMatching.forEach((p) => {
+    const key = normalizeHubClassCode(p.classCode) || p.id;
+    const list = byClass.get(key) || [];
+    list.push(p);
+    byClass.set(key, list);
+  });
+
+  let claimedCount = 0;
+  let mergedCount = 0;
+  const reconciled: HubLearningProfile[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const group of byClass.values()) {
+    // Pick canonical profile: prefer one already linked to this uid, else lowest STT
+    const sorted = sortHubProfilesByStt(group);
+    const primary = sorted.find((p) => p.studentUid === params.uid) || sorted[0];
+    const others = sorted.filter((p) => p.id !== primary.id);
+
+    const needsClaim =
+      !primary.studentUid ||
+      primary.studentUid !== params.uid ||
+      primary.syncStatus !== 'synced' ||
+      normalizeHubEmail(primary.studentEmail) !== normalizedEmail;
+    const needsMerge = others.length > 0;
+
+    if (needsClaim || needsMerge) {
+      const mergedTestResults = dedupeHubTestResults([primary.testResults, ...others.map((o) => o.testResults)]);
+      const mergedBadges = dedupeHubBadges([primary.badges, ...others.map((o) => o.badges)]);
+      const mergedWrongTopics = dedupeStrings([primary.wrongTopics, ...others.map((o) => o.wrongTopics)]);
+      const mergedXp = Math.max(primary.xp || 0, ...others.map((o) => o.xp || 0));
+      const mergedPlaygroundCount = Math.max(
+        primary.playgroundCount || 0,
+        ...others.map((o) => o.playgroundCount || 0),
+        mergedTestResults.filter((tr) => tr.source === 'playground').length
+      );
+      const mergedPlaygroundScore = Number(
+        Math.max(
+          primary.playgroundScore || 0,
+          ...others.map((o) => o.playgroundScore || 0),
+          mergedTestResults
+            .filter((tr) => tr.source === 'playground')
+            .reduce((sum, tr) => sum + (tr.score || 0), 0)
+        ).toFixed(2)
+      );
+      const mergedFromIds = dedupeStrings(
+        [primary.mergedFromIds, others.map((o) => o.id)],
+        50
+      );
+
+      const ref = doc(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION, primary.id);
+      try {
+        await updateDoc(
+          ref,
+          stripUndefinedDeep({
+            studentUid: params.uid,
+            studentId: params.uid,
+            studentEmail: normalizedEmail,
+            status: 'synced' as HubAccountSyncStatus,
+            syncStatus: 'synced' as HubAccountSyncStatus,
+            xp: mergedXp,
+            playgroundCount: mergedPlaygroundCount,
+            playgroundScore: mergedPlaygroundScore,
+            wrongTopics: mergedWrongTopics,
+            badges: mergedBadges,
+            testResults: mergedTestResults,
+            ...(mergedFromIds.length > 0 ? { mergedFromIds } : {}),
+            updatedAt: nowIso,
+            serverUpdatedAt: serverTimestamp(),
+          })
+        );
+        if (needsClaim) claimedCount += 1;
+        if (needsMerge) mergedCount += 1;
+        reconciled.push({
+          ...primary,
+          studentUid: params.uid,
+          studentId: params.uid,
+          studentEmail: normalizedEmail,
+          status: 'synced',
+          syncStatus: 'synced',
+          xp: mergedXp,
+          playgroundCount: mergedPlaygroundCount,
+          playgroundScore: mergedPlaygroundScore,
+          wrongTopics: mergedWrongTopics,
+          badges: mergedBadges,
+          testResults: mergedTestResults,
+          mergedFromIds,
+          updatedAt: nowIso,
+        });
+      } catch {
+        reconciled.push(primary);
+      }
+    } else {
+      reconciled.push(primary);
+    }
+  }
+
+  return {
+    claimedCount,
+    mergedCount,
+    profiles: sortHubProfilesByStt(reconciled),
+  };
 }
 
 export async function linkStudentUidToHubProfile(params: {
@@ -558,6 +1226,7 @@ export async function linkStudentUidToHubProfile(params: {
   const nowIso = new Date().toISOString();
   const activeHubDb = getActiveHubDb();
   const profileRef = doc(activeHubDb, HUB_LEARNING_PROFILES_COLLECTION, docId);
+  const normalizedEmail = normalizeHubEmail(params.studentEmail);
 
   try {
     let className = normalizedCode;
@@ -570,7 +1239,7 @@ export async function linkStudentUidToHubProfile(params: {
         ownerId = typeof clsData.ownerId === 'string' ? clsData.ownerId : undefined;
       }
     } catch {
-      // class lookup is optional when linking directly by classCode + stt
+      // optional class metadata lookup
     }
 
     const existingSnap = await getDoc(profileRef).catch(() => null);
@@ -578,19 +1247,27 @@ export async function linkStudentUidToHubProfile(params: {
       ? (existingSnap.data() as Record<string, unknown>)
       : null;
 
+    const cleanName = String(existingData?.studentName || params.studentName || 'Học sinh').slice(0, 150);
     const payload = stripUndefinedDeep({
       id: docId,
       classCode: normalizedCode,
       className: String(existingData?.className || className),
       stt,
+      studentCode:
+        typeof existingData?.studentCode === 'string' && existingData.studentCode.trim()
+          ? existingData.studentCode.trim().toUpperCase()
+          : `${normalizedCode}_${String(stt).padStart(2, '0')}`,
       studentUid: params.studentUid,
       studentId: params.studentUid,
-      studentName: String(existingData?.studentName || params.studentName || 'Học sinh').slice(0, 150),
-      ...(params.studentEmail?.trim()
-        ? { studentEmail: params.studentEmail.trim().toLowerCase().slice(0, 200) }
-        : {}),
+      studentName: cleanName,
+      fullName: cleanName,
+      ...(normalizedEmail ? { studentEmail: normalizedEmail.slice(0, 200) } : {}),
+      status: 'synced' as HubAccountSyncStatus,
+      syncStatus: 'synced' as HubAccountSyncStatus,
       ...(existingData?.ownerId || ownerId ? { ownerId: existingData?.ownerId || ownerId } : {}),
       xp: typeof existingData?.xp === 'number' ? existingData.xp : 0,
+      playgroundCount: typeof existingData?.playgroundCount === 'number' ? existingData.playgroundCount : 0,
+      playgroundScore: typeof existingData?.playgroundScore === 'number' ? existingData.playgroundScore : 0,
       badges: Array.isArray(existingData?.badges) ? existingData.badges : [],
       testResults: Array.isArray(existingData?.testResults) ? existingData.testResults : [],
       joinedAt:
@@ -623,18 +1300,16 @@ async function resolveTargetStudentHubProfile(params: {
     if (exact) return exact;
   }
 
-  // Prefer profiles with valid classCode & stt
   return profiles.find((p) => p.classCode && p.stt > 0) || profiles[0];
 }
 
 // ============================================================================
-// 3. WRITE testResults & INCREMENT xp INTO hub_learning_profiles/${classCode}_${stt}
+// 3. WRITE testResults, PLAYGROUND COUNTERS & XP INTO hub_learning_profiles/${classCode}_${stt}
 // ============================================================================
 
 export function calculateExamXpReward(score: number, maxScore = 10): number {
   const safeMax = maxScore > 0 ? maxScore : 10;
   const ratio = Math.max(0, Math.min(1, score / safeMax));
-  // 20 base XP for completing + up to 80 performance XP (100 XP for a perfect 10)
   return Math.max(10, Math.round(20 + ratio * 80));
 }
 
@@ -647,8 +1322,10 @@ export async function recordExamResultToHubProfile(params: {
   maxScore?: number;
   source?: 'exam_bank' | 'playground';
   xpEarned?: number;
+  wrongTopics?: string[];
 }): Promise<HubSyncOutcome> {
-  const { studentUid, studentEmail, preferredClassCode, submission } = params;
+  const { studentUid, preferredClassCode, submission } = params;
+  const normalizedEmail = normalizeHubEmail(params.studentEmail);
   const resolvedMaxScore =
     typeof params.maxScore === 'number' && params.maxScore > 0 ? params.maxScore : 10;
   const xpEarned =
@@ -663,7 +1340,7 @@ export async function recordExamResultToHubProfile(params: {
   try {
     const profile = await resolveTargetStudentHubProfile({
       studentUid,
-      studentEmail,
+      studentEmail: normalizedEmail,
       preferredClassCode,
     });
 
@@ -671,13 +1348,20 @@ export async function recordExamResultToHubProfile(params: {
       return {
         synced: false,
         xpEarned,
-        error: 'Chưa tìm thấy hồ sơ hub_learning_profiles khớp studentUid đang đăng nhập.',
+        error: 'Chưa tìm thấy hồ sơ hub_learning_profiles khớp email/studentUid đang đăng nhập.',
       };
     }
 
     const docId = buildHubProfileDocId(profile.classCode, profile.stt);
     const profileRef = doc(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION, docId);
     const nowIso = new Date().toISOString();
+
+    const inferredWrongTopics =
+      params.wrongTopics && params.wrongTopics.length > 0
+        ? params.wrongTopics
+        : (submission.wrongQuestionsCount || 0) > 0 || (submission.totalScore ?? 0) < 7
+        ? [`${submission.examTitle || submission.examCode} (${(submission.totalScore ?? 0).toFixed(1)}đ)`]
+        : [];
 
     const testResultEntry: HubTestResult = {
       id: submission.id || `exam_${Date.now()}`,
@@ -690,21 +1374,31 @@ export async function recordExamResultToHubProfile(params: {
       xpEarned,
       durationSeconds: submission.durationSeconds || 0,
       source: params.source || 'exam_bank',
+      studentEmail: normalizedEmail || profile.studentEmail || undefined,
+      studentUid,
+      studentCode: profile.studentCode,
+      wrongCount: submission.wrongQuestionsCount,
+      ...(inferredWrongTopics.length > 0 ? { wrongTopics: inferredWrongTopics } : {}),
       submittedAt: submission.submittedAt || nowIso,
     };
+
+    const nextWrongTopics = dedupeStrings([profile.wrongTopics, inferredWrongTopics]);
 
     try {
       await updateDoc(
         profileRef,
         stripUndefinedDeep({
+          ...(normalizedEmail ? { studentEmail: normalizedEmail } : {}),
+          status: 'synced' as HubAccountSyncStatus,
+          syncStatus: 'synced' as HubAccountSyncStatus,
           testResults: arrayUnion(testResultEntry),
           xp: increment(xpEarned),
+          ...(nextWrongTopics.length > 0 ? { wrongTopics: nextWrongTopics } : {}),
           updatedAt: nowIso,
           serverUpdatedAt: serverTimestamp(),
         })
       );
     } catch {
-      // Fallback if document was newly initialized under canonical `${classCode}_${stt}`
       await setDoc(
         profileRef,
         stripUndefinedDeep({
@@ -712,12 +1406,17 @@ export async function recordExamResultToHubProfile(params: {
           classCode: profile.classCode,
           className: profile.className || profile.classCode,
           stt: profile.stt,
+          studentCode: profile.studentCode,
           studentUid,
           studentId: studentUid,
           studentName: profile.studentName || params.studentName || submission.studentName || 'Học sinh',
-          ...(studentEmail ? { studentEmail: studentEmail.trim().toLowerCase() } : {}),
+          fullName: profile.studentName || params.studentName || submission.studentName || 'Học sinh',
+          ...(normalizedEmail ? { studentEmail: normalizedEmail } : {}),
+          status: 'synced' as HubAccountSyncStatus,
+          syncStatus: 'synced' as HubAccountSyncStatus,
           testResults: arrayUnion(testResultEntry),
           xp: increment(xpEarned),
+          ...(nextWrongTopics.length > 0 ? { wrongTopics: nextWrongTopics } : {}),
           updatedAt: nowIso,
           serverUpdatedAt: serverTimestamp(),
         }),
@@ -758,7 +1457,8 @@ export async function awardPlaygroundRewardToHubProfile(params: {
     icon?: string;
   };
 }): Promise<HubSyncOutcome> {
-  const { studentUid, studentEmail, preferredClassCode } = params;
+  const { studentUid, preferredClassCode } = params;
+  const normalizedEmail = normalizeHubEmail(params.studentEmail);
   const xpEarned = Math.max(0, Math.round(params.xpReward));
 
   if (hubInitError || !studentUid || studentUid === 'guest_student') {
@@ -768,7 +1468,7 @@ export async function awardPlaygroundRewardToHubProfile(params: {
   try {
     const profile = await resolveTargetStudentHubProfile({
       studentUid,
-      studentEmail,
+      studentEmail: normalizedEmail,
       preferredClassCode,
     });
 
@@ -783,15 +1483,19 @@ export async function awardPlaygroundRewardToHubProfile(params: {
     const docId = buildHubProfileDocId(profile.classCode, profile.stt);
     const profileRef = doc(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION, docId);
     const nowIso = new Date().toISOString();
+    const numericScore = Number(params.score.toFixed(2));
 
     const testResultEntry: HubTestResult = {
       id: `play_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       examCode: normalizeExamCode(params.activityCode || 'SANCHOI'),
       examTitle: params.activityTitle.slice(0, 200),
-      score: Number(params.score.toFixed(2)),
+      score: numericScore,
       maxScore: params.maxScore,
       xpEarned,
       source: 'playground',
+      studentEmail: normalizedEmail || profile.studentEmail || undefined,
+      studentUid,
+      studentCode: profile.studentCode,
       ...(params.badge ? { badgeId: params.badge.id, badgeName: params.badge.name } : {}),
       submittedAt: nowIso,
     };
@@ -808,8 +1512,13 @@ export async function awardPlaygroundRewardToHubProfile(params: {
       : undefined;
 
     const updatePayload = stripUndefinedDeep({
+      ...(normalizedEmail ? { studentEmail: normalizedEmail } : {}),
+      status: 'synced' as HubAccountSyncStatus,
+      syncStatus: 'synced' as HubAccountSyncStatus,
       testResults: arrayUnion(testResultEntry),
       xp: increment(xpEarned),
+      playgroundCount: increment(1),
+      playgroundScore: increment(numericScore),
       ...(badgeEntry ? { badges: arrayUnion(badgeEntry) } : {}),
       updatedAt: nowIso,
       serverUpdatedAt: serverTimestamp(),
@@ -825,10 +1534,12 @@ export async function awardPlaygroundRewardToHubProfile(params: {
           classCode: profile.classCode,
           className: profile.className || profile.classCode,
           stt: profile.stt,
+          studentCode: profile.studentCode,
           studentUid,
           studentId: studentUid,
           studentName: profile.studentName || params.studentName || 'Học sinh',
-          ...(studentEmail ? { studentEmail: studentEmail.trim().toLowerCase() } : {}),
+          fullName: profile.studentName || params.studentName || 'Học sinh',
+          ...(normalizedEmail ? { studentEmail: normalizedEmail } : {}),
           ...updatePayload,
         }),
         { merge: true }
@@ -849,5 +1560,27 @@ export async function awardPlaygroundRewardToHubProfile(params: {
       xpEarned,
       error: err instanceof Error ? err.message : 'Không thể cộng XP và huy hiệu vào hub_learning_profiles.',
     };
+  }
+}
+
+export async function saveAiLearningPathToHubProfile(
+  profileDocId: string,
+  aiLearningPath: AiLearningPathRecord
+): Promise<boolean> {
+  if (hubInitError || !profileDocId) return false;
+  try {
+    const profileRef = doc(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION, profileDocId);
+    await updateDoc(
+      profileRef,
+      stripUndefinedDeep({
+        aiLearningPath,
+        updatedAt: new Date().toISOString(),
+        serverUpdatedAt: serverTimestamp(),
+      })
+    );
+    return true;
+  } catch (err) {
+    logHubFirestoreWarning(err, OperationType.UPDATE, `${HUB_LEARNING_PROFILES_COLLECTION}/${profileDocId}`);
+    return false;
   }
 }

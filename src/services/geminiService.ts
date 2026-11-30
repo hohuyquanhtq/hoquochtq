@@ -1,4 +1,5 @@
-import { CognitiveLevel, Question } from '../types';
+import { AiLearningPathRecord, CognitiveLevel, HubTestResult, Question } from '../types';
+import { auth } from './firebase';
 
 const VALID_LEVELS = new Set<CognitiveLevel>([
   'nhan_biet',
@@ -79,5 +80,98 @@ export async function classifyMissingCognitiveLevelsWithAi(
     return {};
   } finally {
     clearTimeout(timeoutId);
+  }
+}
+
+export interface GenerateLearningPathRequest {
+  studentEmail: string;
+  studentCode?: string;
+  studentName?: string;
+  classId?: string;
+  classCode?: string;
+  className?: string;
+  grade?: string;
+  testResults?: HubTestResult[];
+  playgroundCount?: number;
+  playgroundScore?: number;
+  xp?: number;
+  wrongTopics?: string[];
+}
+
+export interface GenerateLearningPathResult {
+  ok: boolean;
+  learningPath?: AiLearningPathRecord;
+  error?: string;
+}
+
+/**
+ * Calls server-side POST /api/ai/learning-path with Firebase ID Token.
+ * Always receives 200 OK (including foundational Chemistry path when student has 0 tests/activities).
+ */
+export async function generateStudentAiLearningPath(
+  params: GenerateLearningPathRequest
+): Promise<GenerateLearningPathResult> {
+  const normalizedEmail = (params.studentEmail || '').trim().toLowerCase();
+  if (!normalizedEmail) {
+    return {
+      ok: false,
+      error: 'Học sinh chưa có email hợp lệ để đồng bộ dữ liệu và tạo lộ trình AI.',
+    };
+  }
+
+  try {
+    const idToken = auth?.currentUser ? await auth.currentUser.getIdToken() : '';
+    if (!idToken) {
+      return {
+        ok: false,
+        error: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại trước khi tạo lộ trình AI.',
+      };
+    }
+
+    const response = await fetch('/api/ai/learning-path', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        studentEmail: normalizedEmail,
+        studentCode: params.studentCode,
+        studentName: params.studentName,
+        classId: params.classId,
+        classCode: params.classCode,
+        className: params.className,
+        grade: params.grade,
+        testResults: (params.testResults || []).slice(0, 60),
+        playgroundCount: params.playgroundCount ?? 0,
+        playgroundScore: params.playgroundScore ?? 0,
+        xp: params.xp ?? 0,
+        wrongTopics: (params.wrongTopics || []).slice(0, 20),
+      }),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.learningPath) {
+      return {
+        ok: false,
+        error:
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error
+            : `Không thể tạo lộ trình AI cá nhân (HTTP ${response.status}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      learningPath: data.learningPath as AiLearningPathRecord,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? `Lỗi kết nối API lộ trình AI: ${err.message}`
+          : 'Không thể kết nối máy chủ tạo lộ trình AI.',
+    };
   }
 }

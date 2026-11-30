@@ -74,6 +74,11 @@ export interface HubTestResult {
   xpEarned: number;
   durationSeconds?: number;
   source: 'exam_bank' | 'playground';
+  studentEmail?: string;
+  studentUid?: string;
+  studentCode?: string;
+  wrongCount?: number;
+  wrongTopics?: string[];
   badgeId?: string;
   badgeName?: string;
   submittedAt: string;
@@ -88,21 +93,64 @@ export interface HubBadge {
   source?: 'exam_bank' | 'playground';
 }
 
+export type HubAccountSyncStatus = 'synced' | 'pending_registration';
+
+export interface AiLearningPathStep {
+  week: string;
+  title: string;
+  focusTopics: string[];
+  activities: string[];
+  targetOutcome: string;
+}
+
+export interface AiLearningPathRecord {
+  studentEmail: string;
+  studentCode?: string;
+  studentName: string;
+  classId?: string;
+  className?: string;
+  grade: string;
+  mode: 'personalized' | 'foundational';
+  summary: string;
+  strengths: string[];
+  gapsToImprove: string[];
+  steps: AiLearningPathStep[];
+  recommendedPlaygroundMissions: string[];
+  metrics: {
+    hqtestCount: number;
+    hqtestAvgScore: number | null;
+    playgroundCount: number;
+    playgroundScore: number;
+    totalXp: number;
+  };
+  generatedAt: string;
+  source: 'gemini_ai' | 'curriculum_fallback';
+}
+
 export interface HubLearningProfile {
   id: string; // `${classCode}_${stt}`
   classId?: string;
   classCode: string;
   className?: string;
   stt: number;
+  studentCode?: string; // VD: TCV10H_02
   studentUid?: string;
   studentId?: string;
   studentName: string;
-  studentEmail?: string;
+  fullName?: string;
+  studentEmail?: string; // Always normalized lowercase
+  status?: HubAccountSyncStatus;
+  syncStatus?: HubAccountSyncStatus;
   ownerId?: string;
   teacherId?: string;
   xp: number;
+  playgroundCount?: number;
+  playgroundScore?: number;
+  wrongTopics?: string[];
   badges?: HubBadge[];
   testResults?: HubTestResult[];
+  aiLearningPath?: AiLearningPathRecord;
+  mergedFromIds?: string[];
   joinedAt?: string;
   updatedAt?: string;
 }
@@ -116,13 +164,19 @@ export interface ClassEnrollment {
   teacherName: string;
   studentId: string;
   studentUid?: string;
+  studentCode?: string;
   studentName: string;
   studentEmail: string;
   studentClassName?: string;
+  syncStatus?: HubAccountSyncStatus;
   stt?: number;
   xp?: number;
+  playgroundCount?: number;
+  playgroundScore?: number;
+  wrongTopics?: string[];
   badges?: HubBadge[];
   testResults?: HubTestResult[];
+  aiLearningPath?: AiLearningPathRecord;
   hubProfileDocId?: string;
   source?: 'hub' | 'local';
   joinedAt: string;
