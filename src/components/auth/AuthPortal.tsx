@@ -42,10 +42,8 @@ import {
   registerTeacherAccount,
   registerStudentAccount,
   requestPasswordReset,
-  sendVerificationEmailToCurrentUser,
   inspectAccountSyncStatus,
-  EXPECTED_PRIMARY_ADMIN_EMAIL,
-  isDefaultSuperAdminEmail,
+  isSuperAdminDebugEnabled,
   AccountSyncDiagnostic,
   ProfileDiagnosticError,
 } from '../../services/authService';
@@ -67,8 +65,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
     pendingDraft,
     refreshProfile,
     retrySyncMissingProfile,
+    quickInitDefaultStudent,
     logout,
   } = useAuth();
+
+  const isDebugMode = isSuperAdminDebugEnabled(firebaseUser?.email);
 
   const [mode, setMode] = useState<AuthViewMode>('login');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -120,15 +121,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
   const [recoverClassName, setRecoverClassName] = useState(pendingDraft?.className || '');
   const [recoverClassCode, setRecoverClassCode] = useState(pendingDraft?.classCode || '');
 
-  // Live Auth/Firestore sync diagnostic state
+  // Live Auth/Firestore sync diagnostic state (Super Admin DEBUG mode only)
   const [syncDiag, setSyncDiag] = useState<AccountSyncDiagnostic | null>(null);
   const [isCheckingDiag, setIsCheckingDiag] = useState(false);
-  const [isSendingVerification, setIsSendingVerification] = useState(false);
-  const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
 
   const loadSyncDiagnostic = useCallback(async (forceTokenRefresh = false) => {
     const targetUser = auth?.currentUser || firebaseUser;
-    if (!targetUser) return;
+    if (!targetUser || !isSuperAdminDebugEnabled(targetUser.email)) return;
     setIsCheckingDiag(true);
     try {
       const diag = await inspectAccountSyncStatus(targetUser, forceTokenRefresh);
@@ -148,10 +147,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
   }, [firebaseUser]);
 
   useEffect(() => {
-    if ((authState === 'missing_profile' || authState === 'profile_read_error') && firebaseUser) {
+    if (isDebugMode && (authState === 'missing_profile' || authState === 'profile_read_error') && firebaseUser) {
       void loadSyncDiagnostic(false);
     }
-  }, [authState, firebaseUser, loadSyncDiagnostic]);
+  }, [isDebugMode, authState, firebaseUser, loadSyncDiagnostic]);
 
   const clearBanners = () => {
     setErrorMsg(null);
@@ -205,6 +204,59 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
   }
 
   if (authState === 'profile_read_error') {
+    // Technical Firestore diagnostic panel is strictly gated behind Super Admin DEBUG mode
+    if (!isDebugMode) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-3xl shadow-xl p-7 sm:p-8 max-w-md w-full space-y-5 text-center">
+            <div className="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
+              <RefreshCw className="w-6 h-6" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-extrabold text-slate-900">
+                Đang đồng bộ lại thông tin tài khoản
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Kết nối tới dữ liệu hồ sơ tạm thời bị gián đoạn. Vui lòng nhấn thử lại để vào hệ thống.
+              </p>
+            </div>
+            {errorMsg && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                {errorMsg}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={async () => {
+                  clearBanners();
+                  setIsSubmitting(true);
+                  try {
+                    await refreshProfile();
+                  } finally {
+                    setIsSubmitting(false);
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw className={`w-4 h-4 ${isSubmitting ? 'animate-spin' : ''}`} />
+                <span>{isSubmitting ? 'Đang tải lại...' : 'Thử lại'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void logout()}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center gap-1.5"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Đăng xuất</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     const activeDiag = authDiagnostic || syncDiag?.userDocError || errorDiag;
     const headingByCategory: Record<string, string> = {
       read_permission_denied: 'Không đủ quyền đọc hồ sơ Firestore (Permission denied)',
@@ -228,7 +280,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
             </div>
             <div>
               <span className="text-[11px] font-bold uppercase tracking-wider text-rose-700">
-                CHẨN ĐOÁN LỖI FIRESTORE
+                SUPER ADMIN DEBUG · FIRESTORE DIAGNOSTIC
               </span>
               <h2 className="text-base font-extrabold text-slate-900">{title}</h2>
             </div>
@@ -236,9 +288,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
 
           <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
             <p className="font-bold">{authError || activeDiag?.userMessage || 'Không thể đọc dữ liệu hồ sơ người dùng từ Firestore.'}</p>
-            <p className="text-[11px] text-rose-800">
-              Hệ thống giữ nguyên phiên Firebase Auth hiện tại ({firebaseUser?.email || 'đã đăng nhập'}) để bạn kiểm tra nguyên nhân thực tế mà không tự ý chuyển hướng hay tạo tài khoản trùng.
-            </p>
           </div>
 
           <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5">
@@ -606,230 +655,66 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
   }
 
   if (authState === 'missing_profile') {
-    const isEmailVerified = Boolean(syncDiag?.emailVerified ?? firebaseUser?.emailVerified);
     const hasAdminAuthority = Boolean(syncDiag?.hasTrustedAdminAuthority);
-    const isExpectedPrimaryAdmin = isDefaultSuperAdminEmail(firebaseUser?.email);
 
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-        <div className="bg-white border border-amber-200 rounded-3xl shadow-xl p-7 sm:p-8 max-w-xl w-full space-y-5">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
-              <AlertCircle className="w-6 h-6" />
+        <div className="bg-white border border-slate-200 rounded-3xl shadow-xl p-7 sm:p-8 max-w-xl w-full space-y-5">
+          <div className="flex items-center gap-3.5">
+            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-blue-700 to-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+              <FlaskConical className="w-6 h-6" />
             </div>
             <div>
-              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-700">
-                CẦN HOÀN TẤT ĐỒNG BỘ HỒ SƠ
+              <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                HOÀN TẤT HỒ SƠ NGƯỜI DÙNG
               </span>
-              <h2 className="text-base font-extrabold text-slate-900">
-                {firebaseUser?.email || 'Tài khoản đã xác thực'}
+              <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                Chào mừng {firebaseUser?.email || 'bạn'} đến với {APP_CONFIG.APP_NAME}
               </h2>
             </div>
           </div>
 
-          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1.5 leading-relaxed">
-            <p className="font-bold">
-              Tài khoản Firebase Auth đã đăng nhập hợp lệ, nhưng hồ sơ trên Firestore chưa tồn tại hoặc chưa đầy đủ các trường bắt buộc.
-            </p>
-            <p>
-              {authError ||
-                'Hệ thống giữ nguyên phiên Auth hiện tại và không tạo tài khoản trùng lặp.'}
-            </p>
-          </div>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            Tài khoản của bạn đã đăng nhập thành công. Vui lòng chọn vai trò và điền thông tin cơ bản để tạo hồ sơ và vào hệ thống ngay.
+          </p>
 
-          {syncDiag?.projectMismatchSuspected && (
-            <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold">
-              Cảnh báo: Biến môi trường trên Vercel/môi trường chạy có Project ID hoặc Database ID khác với <code className="font-mono">firebase-applet-config.json</code>.
+          {authError && !errorMsg && (
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <span>{authError}</span>
             </div>
           )}
 
-          {/* Live Auth + Firestore Inspection Status */}
-          <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-800 uppercase tracking-wide">
-                Trạng thái xác thực &amp; Firestore
-              </span>
-              {isCheckingDiag && (
-                <span className="text-blue-600 font-semibold flex items-center gap-1">
-                  <RefreshCw className="w-3 h-3 animate-spin" />
-                  Đang kiểm tra...
+          {/* Super Admin DEBUG-only diagnostic block */}
+          {isDebugMode && syncDiag && (
+            <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-slate-800 uppercase tracking-wide">
+                  Super Admin Debug · Firestore Status
                 </span>
-              )}
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
-              <div>
-                <span className="text-slate-500">UID Auth:</span>{' '}
-                <code className="font-mono bg-slate-200/70 px-1.5 py-0.5 rounded text-[10px]">
-                  {firebaseUser?.uid || '—'}
-                </code>
+                {isCheckingDiag && (
+                  <span className="text-blue-600 font-semibold flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    Đang kiểm tra...
+                  </span>
+                )}
               </div>
-              <div>
-                <span className="text-slate-500">Project / DB:</span>{' '}
-                <code className="font-mono bg-slate-200/70 px-1 py-0.5 rounded text-[10px]">
-                  {syncDiag ? `${syncDiag.projectId} / ${syncDiag.databaseId}` : 'Đang kiểm tra...'}
-                </code>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
+                <div>
+                  <span className="text-slate-500">UID:</span>{' '}
+                  <code className="font-mono bg-slate-200/70 px-1.5 py-0.5 rounded text-[10px]">
+                    {firebaseUser?.uid || '—'}
+                  </code>
+                </div>
+                <div>
+                  <span className="text-slate-500">Project / DB:</span>{' '}
+                  <code className="font-mono bg-slate-200/70 px-1 py-0.5 rounded text-[10px]">
+                    {syncDiag.projectId} / {syncDiag.databaseId}
+                  </code>
+                </div>
               </div>
-              <div>
-                <span className="text-slate-500">Hồ sơ users/&#123;uid&#125;:</span>{' '}
-                <strong
-                  className={
-                    syncDiag?.userDocError
-                      ? 'text-rose-700'
-                      : syncDiag?.userDocExists
-                      ? 'text-amber-700'
-                      : 'text-rose-700'
-                  }
-                >
-                  {syncDiag
-                    ? syncDiag.userDocError
-                      ? `Lỗi ${syncDiag.userDocError.code} (${syncDiag.userDocError.operation})`
-                      : syncDiag.userDocExists
-                      ? `Thiếu: ${syncDiag.userDocMissingFields.join(', ') || 'cần đồng bộ'}`
-                      : 'Chưa tồn tại'
-                    : 'Đang kiểm tra...'}
-                </strong>
-              </div>
-              <div>
-                <span className="text-slate-500">Quyền Admin máy chủ:</span>{' '}
-                <strong className={hasAdminAuthority ? 'text-emerald-700' : syncDiag?.adminDocError ? 'text-rose-700' : 'text-slate-600'}>
-                  {syncDiag
-                    ? hasAdminAuthority
-                      ? 'Hợp lệ (admins/{uid})'
-                      : syncDiag.adminDocDiagnostic
-                      ? `Lỗi ${syncDiag.adminDocDiagnostic.code} tại ${syncDiag.adminDocDiagnostic.path}`
-                      : syncDiag.adminDocError
-                      ? syncDiag.adminDocError
-                      : 'Chưa có admins/{uid}'
-                    : 'Đang kiểm tra...'}
-                </strong>
-              </div>
-              <div>
-                <span className="text-slate-500">Xác minh email:</span>{' '}
-                <strong className={isEmailVerified ? 'text-emerald-700' : 'text-amber-700'}>
-                  {isEmailVerified ? 'Đã xác minh' : 'Chưa xác minh'}
-                </strong>
-              </div>
-            </div>
-          </div>
-
-          {!hasAdminAuthority && isExpectedPrimaryAdmin && (
-            <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-950 space-y-2 leading-relaxed">
-              <div className="font-bold text-indigo-900 flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span>Khởi tạo quyền Admin chính một lần trên máy chủ Firebase</span>
-              </div>
-              <p>
-                Vì lý do bảo mật, trình duyệt không được phép tự tạo document <code className="font-mono">admins/{firebaseUser?.uid}</code> hoặc tự gán <code className="font-mono">role: &quot;admin&quot;</code>. Hãy thực hiện 1 trong 2 cách sau:
-              </p>
-              <ul className="list-disc list-inside space-y-1 text-indigo-900">
-                <li>
-                  <strong>Cách A (Firebase Console):</strong> Mở Firestore Database{' '}
-                  <code className="font-mono bg-white/80 px-1 rounded">{syncDiag?.databaseId || 'ai-studio-chemtest-2d596eaa-de9e-460a-8554-f85091b4622e'}</code> → tạo collection <code className="font-mono">admins</code> → Document ID{' '}
-                  <code className="font-mono bg-white/80 px-1 rounded">{firebaseUser?.uid}</code> với{' '}
-                  <code className="font-mono">{`{ email, role: "admin", isActive: true }`}</code>.
-                </li>
-                <li>
-                  <strong>Cách B (Admin SDK Script):</strong> Chạy{' '}
-                  <code className="font-mono bg-white/80 px-1 rounded">node scripts/restore-admin-profile.mjs</code> cùng Service Account JSON ở máy quản trị.
-                </li>
-              </ul>
-              <button
-                type="button"
-                disabled={isCheckingDiag}
-                onClick={async () => {
-                  clearBanners();
-                  await refreshProfile();
-                  await loadSyncDiagnostic(true);
-                }}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingDiag ? 'animate-spin' : ''}`} />
-                <span>Kiểm tra lại quyền Admin từ máy chủ</span>
-              </button>
             </div>
           )}
-
-          {/* Independent Email Verification Section */}
-          <div
-            className={`p-3.5 rounded-2xl border text-xs space-y-2 ${
-              isEmailVerified
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-slate-50 border-slate-200 text-slate-800'
-            }`}
-          >
-            {isEmailVerified ? (
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 font-bold text-emerald-800">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Email đã được xác minh ({firebaseUser?.email})</span>
-                </div>
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center gap-2 font-bold text-slate-900">
-                  <Mail className="w-4 h-4 text-blue-600 shrink-0" />
-                  <span>Xác minh địa chỉ email</span>
-                </div>
-                <p className="text-[11px] text-slate-600 leading-relaxed">
-                  Email của tài khoản chưa được xác minh trên Firebase Auth. Lưu ý: Xác minh email không tự động cấp quyền Admin; quyền Admin phải được xác lập riêng bằng cơ chế bảo mật (<code className="font-mono">admins/&#123;uid&#125;</code> hoặc Admin Custom Claim).
-                </p>
-                <div className="flex flex-wrap gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    disabled={isSendingVerification || isRefreshingAuth}
-                    onClick={async () => {
-                      clearBanners();
-                      setIsSendingVerification(true);
-                      try {
-                        const res = await sendVerificationEmailToCurrentUser();
-                        if (res.success) {
-                          setSuccessMsg(
-                            res.warningMessage ||
-                              `Đã gửi email xác minh tới ${firebaseUser?.email || 'hộp thư của bạn'}. Vui lòng kiểm tra Hộp thư đến hoặc Thư rác (Spam).`
-                          );
-                        } else {
-                          setErrorMsg(res.errorMessage || 'Không thể gửi email xác minh.');
-                        }
-                      } finally {
-                        setIsSendingVerification(false);
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-[11px] font-bold flex items-center gap-1.5"
-                  >
-                    <Mail className="w-3.5 h-3.5" />
-                    <span>{isSendingVerification ? 'Đang gửi...' : 'Gửi email xác minh'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isRefreshingAuth || isSendingVerification}
-                    onClick={async () => {
-                      clearBanners();
-                      setIsRefreshingAuth(true);
-                      try {
-                        const res = await refreshProfile();
-                        await loadSyncDiagnostic(true);
-                        if (!res.success && res.errorMessage) {
-                          setErrorMsg(res.errorMessage);
-                        } else if (res.emailVerified) {
-                          setSuccessMsg('Email đã được xác minh và đã làm mới phiên đăng nhập.');
-                        } else {
-                          setErrorMsg(
-                            'Email vẫn chưa được xác minh trên Firebase Auth. Vui lòng mở liên kết trong email trước rồi bấm làm mới lại.'
-                          );
-                        }
-                      } finally {
-                        setIsRefreshingAuth(false);
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-slate-800 text-[11px] font-bold flex items-center gap-1.5"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingAuth ? 'animate-spin' : ''}`} />
-                    <span>{isRefreshingAuth ? 'Đang làm mới...' : 'Tôi đã xác minh – Làm mới'}</span>
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
 
           {errorMsg && (
             <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-1">
@@ -837,9 +722,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <span>{errorMsg}</span>
               </div>
-              {errorDiag && (
+              {isDebugMode && errorDiag && (
                 <div className="pl-6 text-[11px] font-mono text-rose-700">
-                  [{errorDiag.category}] {errorDiag.operation} {errorDiag.path} • code: {errorDiag.code} • project: {errorDiag.projectId}
+                  [{errorDiag.category}] {errorDiag.operation} {errorDiag.path} • code: {errorDiag.code}
                 </div>
               )}
             </div>
@@ -851,7 +736,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
             </div>
           )}
 
-          {/* Dedicated Profile Sync Form */}
+          {/* Friendly Onboarding & Role Selection Form */}
           <form
             onSubmit={async (e) => {
               e.preventDefault();
@@ -875,80 +760,112 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
                         classCode: recoverClassCode.trim() || undefined,
                       }
                 );
-                await loadSyncDiagnostic(false);
+                if (isDebugMode) {
+                  await loadSyncDiagnostic(false);
+                }
                 if (!res.success) {
-                  setErrorMsg(res.errorMessage || 'Chưa thể đồng bộ hồ sơ.');
-                  setErrorDiag(res.errorDiagnostic || null);
+                  setErrorMsg(res.errorMessage || 'Chưa thể tạo hồ sơ. Vui lòng thử lại.');
+                  setErrorDiag(isDebugMode ? res.errorDiagnostic || null : null);
                 } else {
-                  setSuccessMsg(res.warningMessage || 'Đồng bộ hồ sơ thành công');
+                  setSuccessMsg(res.warningMessage || 'Hoàn tất hồ sơ thành công!');
                 }
               } finally {
                 setIsSubmitting(false);
               }
             }}
-            className="space-y-3 pt-1 border-t border-slate-100"
+            className="space-y-4 pt-1 border-t border-slate-100"
           >
             {hasAdminAuthority && (
               <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-semibold flex items-start gap-2">
                 <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                 <span>
-                  Quyền Admin hợp lệ đã được xác thực trên máy chủ. Nhấn <strong>“Đồng bộ hồ sơ”</strong> để tạo hoặc bổ sung các trường còn thiếu cho <code className="font-mono">users/{firebaseUser?.uid}</code>.
+                  Quyền Quản trị viên đã được xác thực. Nhấn <strong>“Hoàn tất &amp; Vào hệ thống”</strong> để khởi tạo hồ sơ.
                 </span>
               </div>
             )}
 
             {!pendingDraft && (
               <>
+                {!hasAdminAuthority && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-2">
+                      Bạn là:
+                    </label>
+                    <div className="grid grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setRecoverRole('student')}
+                        className={`p-3.5 rounded-2xl border text-left transition-all ${
+                          recoverRole !== 'teacher'
+                            ? 'border-blue-600 bg-blue-50/80 ring-2 ring-blue-100'
+                            : 'border-slate-200 hover:border-slate-300 bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 font-extrabold text-xs text-slate-900">
+                          <GraduationCap className="w-4 h-4 text-blue-600" />
+                          <span>Học sinh</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Kích hoạt ngay, vào lớp &amp; làm bài trực tuyến.
+                        </p>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRecoverRole('teacher')}
+                        className={`p-3.5 rounded-2xl border text-left transition-all ${
+                          recoverRole === 'teacher'
+                            ? 'border-indigo-600 bg-indigo-50/80 ring-2 ring-indigo-100'
+                            : 'border-slate-200 hover:border-slate-300 bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 font-extrabold text-xs text-slate-900">
+                          <School className="w-4 h-4 text-indigo-600" />
+                          <span>Giáo viên</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1">
+                          Tạo đề, quản lý lớp (chờ Quản trị viên duyệt).
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Họ và tên hiển thị{' '}
-                    {hasAdminAuthority || syncDiag?.existingName ? (
-                      '(tùy chọn / giữ nguyên nếu đã có)'
-                    ) : (
-                      <span className="text-rose-500">*</span>
-                    )}
+                    Họ và tên <span className="text-rose-500">*</span>
                   </label>
                   <input
                     type="text"
-                    required={!hasAdminAuthority && !syncDiag?.existingName}
+                    required={!hasAdminAuthority}
                     value={recoverName}
                     onChange={(e) => setRecoverName(e.target.value)}
-                    placeholder="Nhập họ và tên của bạn"
-                    className="w-full p-2.5 rounded-xl border border-slate-200 text-xs font-semibold"
+                    placeholder="VD: Nguyễn Minh Anh"
+                    className="w-full p-2.5 rounded-xl border border-slate-200 text-xs font-semibold focus:outline-none focus:border-blue-500"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Vai trò hồ sơ</label>
-                  <select
-                    value={hasAdminAuthority ? 'admin' : recoverRole === 'admin' ? 'student' : recoverRole}
-                    disabled={hasAdminAuthority}
-                    onChange={(e) => setRecoverRole(e.target.value as 'teacher' | 'student')}
-                    className="w-full p-2.5 rounded-xl border border-slate-200 text-xs font-semibold bg-white disabled:bg-slate-100"
-                  >
-                    {hasAdminAuthority ? (
-                      <option value="admin">
-                        Quản trị viên (Admin — Đã xác thực admins/&#123;uid&#125; / Claim)
-                      </option>
-                    ) : (
-                      <>
-                        <option value="student">Học sinh</option>
-                        <option value="teacher">Giáo viên (Chờ Admin duyệt)</option>
-                      </>
-                    )}
-                  </select>
-                </div>
+
                 {recoverRole === 'teacher' && !hasAdminAuthority && (
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Trường / Đơn vị (tùy chọn)</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Trường THPT / Đơn vị công tác
+                    </label>
                     <input
                       type="text"
+                      list="onboarding-schools-list"
                       value={recoverSchool}
                       onChange={(e) => setRecoverSchool(e.target.value)}
-                      className="w-full p-2.5 rounded-xl border border-slate-200 text-xs"
+                      placeholder="Chọn hoặc nhập tên trường..."
+                      className="w-full p-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-blue-500"
                     />
+                    <datalist id="onboarding-schools-list">
+                      {DANANG_HIGH_SCHOOLS.map((schoolName) => (
+                        <option key={schoolName} value={schoolName} />
+                      ))}
+                    </datalist>
                   </div>
                 )}
-                {recoverRole === 'student' && !hasAdminAuthority && (
+
+                {recoverRole !== 'teacher' && !hasAdminAuthority && (
                   <div className="grid grid-cols-2 gap-2.5">
                     <div>
                       <label className="block text-xs font-bold text-slate-700 mb-1">Lớp (tùy chọn)</label>
@@ -956,8 +873,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
                         type="text"
                         value={recoverClassName}
                         onChange={(e) => setRecoverClassName(e.target.value)}
-                        placeholder="12 Hóa 1"
-                        className="w-full p-2.5 rounded-xl border border-slate-200 text-xs"
+                        placeholder="VD: 12 Hóa 1"
+                        className="w-full p-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-blue-500"
                       />
                     </div>
                     <div>
@@ -967,7 +884,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
                         value={recoverClassCode}
                         onChange={(e) => setRecoverClassCode(e.target.value.toUpperCase())}
                         placeholder="VD: 12HOA1"
-                        className="w-full p-2.5 rounded-xl border border-slate-200 text-xs font-mono"
+                        className="w-full p-2.5 rounded-xl border border-slate-200 text-xs font-mono focus:outline-none focus:border-blue-500"
                       />
                     </div>
                   </div>
@@ -975,21 +892,43 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({ onQuickExamCodeLookup })
               </>
             )}
 
-            <div className="flex items-center justify-between gap-3 pt-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pt-2">
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                className="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
               >
-                <RefreshCw className={`w-4 h-4 ${isSubmitting ? 'animate-spin' : ''}`} />
-                <span>{isSubmitting ? 'Đang đồng bộ hồ sơ...' : 'Đồng bộ hồ sơ'}</span>
+                <CheckCircle2 className={`w-4 h-4 ${isSubmitting ? 'animate-pulse' : ''}`} />
+                <span>{isSubmitting ? 'Đang tạo hồ sơ...' : 'Hoàn tất & Vào hệ thống'}</span>
               </button>
+              {!pendingDraft && !hasAdminAuthority && (
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={async () => {
+                    clearBanners();
+                    setIsSubmitting(true);
+                    try {
+                      const res = await quickInitDefaultStudent();
+                      if (!res.success && res.errorMessage) {
+                        setErrorMsg(res.errorMessage);
+                      }
+                    } finally {
+                      setIsSubmitting(false);
+                    }
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200/80 disabled:opacity-60 text-slate-800 text-xs font-bold"
+                >
+                  Vào nhanh (Học sinh)
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-bold"
+                className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold flex items-center justify-center gap-1.5"
               >
-                Đăng xuất
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Đăng xuất</span>
               </button>
             </div>
           </form>

@@ -41,6 +41,7 @@ import {
   EXPECTED_PRIMARY_ADMIN_EMAIL,
   isApprovedAccountStatus,
   isDefaultSuperAdminEmail,
+  isSuperAdminDebugEnabled,
   isSuperAdminRole,
 } from '../constants/superAdmin';
 import {
@@ -54,6 +55,7 @@ export {
   EXPECTED_PRIMARY_ADMIN_EMAIL,
   isApprovedAccountStatus,
   isDefaultSuperAdminEmail,
+  isSuperAdminDebugEnabled,
   isSuperAdminRole,
 };
 const PENDING_PROFILE_STORAGE_KEY = 'hqtest_pending_profile_draft';
@@ -747,6 +749,8 @@ async function readTrustedAdminStatusInternal(
     hasAdminClaim = false;
   }
 
+  const isAllowlisted = isDefaultSuperAdminEmail(authEmail);
+
   try {
     const adminRef = doc(db, 'admins', fbUser.uid);
     const adminSnap = await getDocFromServer(adminRef).catch((serverErr) => {
@@ -778,17 +782,17 @@ async function readTrustedAdminStatusInternal(
       }
     }
   } catch (err) {
-    adminDocDiagnostic = classifyFirestoreOperationError(err, 'GET', adminPath, fbUser.uid);
-    adminDocError = adminDocDiagnostic.userMessage;
+    // Never disrupt regular students/teachers when probing admins/{uid}
+    if (isAllowlisted || options?.attemptClaimApi) {
+      adminDocDiagnostic = classifyFirestoreOperationError(err, 'GET', adminPath, fbUser.uid);
+      adminDocError = adminDocDiagnostic.userMessage;
+    }
   }
 
+  // Only invoke server claim setup for verified allowlisted Super Admins or active admins/{uid} records
   const shouldAttemptClaimSetup =
     !hasAdminClaim &&
-    Boolean(
-      options?.attemptClaimApi ||
-        adminDocExists ||
-        isDefaultSuperAdminEmail(authEmail)
-    );
+    Boolean(isAllowlisted || adminDocActive || (options?.attemptClaimApi && adminDocExists));
 
   if (shouldAttemptClaimSetup) {
     const apiRes = await callSetAdminClaimsApi(fbUser);
@@ -799,10 +803,6 @@ async function readTrustedAdminStatusInternal(
         hasAdminClaim =
           refreshedTokenResult?.claims?.admin === true ||
           isSuperAdminRole(refreshedTokenResult?.claims?.role as string | undefined);
-        if (!hasAdminClaim) {
-          claimApiError =
-            'API đã phản hồi thành công nhưng token.claims.admin chưa bằng true sau khi làm mới ID Token.';
-        }
       } catch (err) {
         claimApiError =
           err instanceof Error
@@ -950,24 +950,29 @@ export async function fetchUserProfileFromFirestore(
 
   const userPath = `users/${fbUser.uid}`;
   const userRef = doc(db, 'users', fbUser.uid);
-
-  let userSnap;
-  try {
-    userSnap = forceServer ? await getDocFromServer(userRef) : await getDoc(userRef);
-  } catch (err) {
-    const diag = classifyFirestoreOperationError(err, 'GET', userPath, fbUser.uid);
-    throw new ProfileAccessError(diag);
-  }
-
-  const raw = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
   const cleanEmail = (fbUser.email || '').trim().toLowerCase();
   const isAllowlistedSuperAdmin = isDefaultSuperAdminEmail(cleanEmail);
 
+  let userSnap: Awaited<ReturnType<typeof getDoc>> | null = null;
+  let readError: unknown = null;
+  try {
+    userSnap = forceServer ? await getDocFromServer(userRef) : await getDoc(userRef);
+  } catch (err) {
+    readError = err;
+    if (!isAllowlistedSuperAdmin) {
+      const diag = classifyFirestoreOperationError(err, 'GET', userPath, fbUser.uid);
+      throw new ProfileAccessError(diag);
+    }
+    console.warn('[HQTest Auth] GET users/{uid} failed for allowlisted Super Admin, continuing gracefully:', err);
+  }
+
+  const raw = userSnap?.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+
   const adminInfo = await readTrustedAdminStatus(fbUser, {
-    attemptClaimApi: isSuperAdminRole(raw?.role as string | undefined) || isAllowlistedSuperAdmin,
+    attemptClaimApi: isAllowlistedSuperAdmin,
   });
   const hasTrustedAdminAuthority =
-    adminInfo.hasAdminClaim || adminInfo.adminDocActive || isAllowlistedSuperAdmin;
+    isAllowlistedSuperAdmin || adminInfo.adminDocActive || adminInfo.hasAdminClaim;
 
   // Automatically elevate and synchronize Super Admin accounts on both `users` and `teachers` collections
   if (hasTrustedAdminAuthority) {
@@ -984,7 +989,7 @@ export async function fetchUserProfileFromFirestore(
         ? raw.pilot_group
         : 'host_school';
 
-    if (!userSnap.exists() || !raw) {
+    if (!userSnap?.exists() || !raw) {
       const newSuperAdminProfile = stripUndefinedDeep({
         uid: fbUser.uid,
         email: cleanEmail,
@@ -998,18 +1003,20 @@ export async function fetchUserProfileFromFirestore(
         serverCreatedAt: serverTimestamp(),
         serverUpdatedAt: serverTimestamp(),
       });
-      await setDoc(userRef, newSuperAdminProfile).catch((err) => {
-        console.warn('[HQTest Auth] Could not create Super Admin users/{uid}:', err);
-      });
-      await syncTeacherRecordDoc(fbUser.uid, {
-        email: cleanEmail,
-        name: resolvedName,
-        role: 'super_admin',
-        status: 'approved',
-        approval_status: 'approved',
-        pilot_group: resolvedPilotGroup,
-        createdAt: nowIso,
-      });
+      if (!readError) {
+        await setDoc(userRef, newSuperAdminProfile).catch((err) => {
+          console.warn('[HQTest Auth] Could not create Super Admin users/{uid}:', err);
+        });
+        await syncTeacherRecordDoc(fbUser.uid, {
+          email: cleanEmail,
+          name: resolvedName,
+          role: 'super_admin',
+          status: 'approved',
+          approval_status: 'approved',
+          pilot_group: resolvedPilotGroup,
+          createdAt: nowIso,
+        });
+      }
       return parseUserDoc(fbUser.uid, fbUser, newSuperAdminProfile, true);
     }
 
@@ -1065,28 +1072,26 @@ export async function fetchUserProfileFromFirestore(
     );
   }
 
-  // Non-allowlisted admin candidates still require valid admin authority
-  const isAdminCandidate =
-    adminInfo.adminDocExists || isSuperAdminRole(raw?.role as string | undefined);
-
-  if (isAdminCandidate) {
-    const projectInfo = getFirebaseProjectInfo();
-    throw new ProfileAccessError({
-      category: 'admin_not_initialized',
-      code: 'admin-custom-claim-required',
-      operation: 'GET',
-      path: `admins/${fbUser.uid}`,
-      projectId: projectInfo.projectId,
-      databaseId: projectInfo.databaseId,
-      uid: fbUser.uid,
-      userMessage:
-        adminInfo.claimApiError ||
-        adminInfo.adminDocError ||
-        `Tài khoản chưa được cấp quyền Super Admin hợp lệ tại admins/${fbUser.uid}.`,
-    });
-  }
-
-  if (!userSnap.exists() || !raw) {
+  // For regular users (teachers & students): if users/{uid} does not exist yet,
+  // auto-create from pending registration draft if available, or return null cleanly for onboarding.
+  if (!userSnap?.exists() || !raw) {
+    const draft = loadPendingDraft(fbUser.uid);
+    if (draft && draft.name.trim().length >= 2) {
+      try {
+        const created = await createOrSyncUserProfileDoc(fbUser, {
+          name: draft.name,
+          role: draft.role,
+          phone: draft.phone,
+          school: draft.school,
+          department: draft.department,
+          className: draft.className,
+          classCode: draft.classCode,
+        });
+        return created.user;
+      } catch (err) {
+        console.warn('[HQTest Auth] Auto-creating profile from pending draft failed:', err);
+      }
+    }
     return null;
   }
 
@@ -1103,7 +1108,72 @@ export async function fetchUserProfileFromFirestore(
     return null;
   }
 
-  return parseUserDoc(fbUser.uid, fbUser, raw, false);
+  // Never trap regular users in an admin diagnostic screen if a stale doc had an unverified admin role
+  const safeRaw =
+    isSuperAdminRole(raw.role as string | undefined)
+      ? { ...raw, role: 'teacher' as const }
+      : raw;
+
+  return parseUserDoc(fbUser.uid, fbUser, safeRaw, false);
+}
+
+export async function autoInitializeDefaultStudentProfile(
+  fbUser: FirebaseUser
+): Promise<AuthActionResult> {
+  if (firebaseInitError || !fbUser?.uid) {
+    return {
+      success: false,
+      errorMessage: 'Không tìm thấy phiên đăng nhập Firebase hiện tại.',
+    };
+  }
+
+  const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+  const fallbackName =
+    (fbUser.displayName || '').trim() ||
+    (cleanEmail.includes('@') ? cleanEmail.split('@')[0] : '') ||
+    'Học sinh HQTest';
+
+  try {
+    const created = await createOrSyncUserProfileDoc(fbUser, {
+      name: fallbackName,
+      role: 'student',
+    });
+
+    let resolvedUser = created.user;
+    if (cleanEmail) {
+      const hubMatch = await syncAndLinkStudentWithHubByEmail({
+        uid: fbUser.uid,
+        email: cleanEmail,
+        studentName: resolvedUser.name,
+        updateHqTestUserDoc: true,
+      }).catch(() => null);
+
+      if (hubMatch?.matched && hubMatch.classCode) {
+        resolvedUser = {
+          ...resolvedUser,
+          className: hubMatch.classCode,
+          hubClassCode: hubMatch.classCode,
+          hubClassName: hubMatch.className || hubMatch.classCode,
+          hubStudentCode: hubMatch.studentCode,
+          hubSynced: true,
+          hubSyncedAt: new Date().toISOString(),
+          hubProfileDocId: hubMatch.hubDocId,
+        };
+      }
+    }
+
+    return {
+      success: true,
+      user: resolvedUser,
+      verifiedFromServer: true,
+      warningMessage: created.warningMessage,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      errorMessage: mapFirebaseAuthError(err),
+    };
+  }
 }
 
 export async function syncUserProfileByUid(

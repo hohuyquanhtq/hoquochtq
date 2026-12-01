@@ -5,6 +5,7 @@ import { subscribeAuthState, auth, firebaseInitError } from '../services/firebas
 import {
   fetchUserProfileFromFirestore,
   syncUserProfileByUid,
+  autoInitializeDefaultStudentProfile,
   reloadAndRefreshCurrentUser,
   verifyCurrentUserAdminClaim,
   loadPendingDraft,
@@ -19,6 +20,7 @@ import { StorageService } from '../services/storage';
 import {
   isApprovedAccountStatus,
   isDefaultSuperAdminEmail,
+  isSuperAdminDebugEnabled,
   isSuperAdminRole,
   isSuperAdminUser,
 } from '../constants/superAdmin';
@@ -57,6 +59,11 @@ interface AuthContextValue {
     errorMessage?: string;
     errorDiagnostic?: ProfileDiagnosticError;
     warningMessage?: string;
+  }>;
+  quickInitDefaultStudent: () => Promise<{
+    success: boolean;
+    user?: User;
+    errorMessage?: string;
   }>;
   setLocalUpdatedProfile: (profile: User) => void;
   logout: () => Promise<void>;
@@ -108,15 +115,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
     setAuthDiagnostic(null);
 
+    const isDebugMode = isSuperAdminDebugEnabled(fbUser.email);
+    const isAllowlistedSuperAdmin = isDefaultSuperAdminEmail(fbUser.email);
+
     try {
       let profile = await fetchUserProfileFromFirestore(fbUser);
 
       // Avoid brief flash if signup just triggered onAuthStateChanged while initial setDoc is finishing
       if (!profile && loadPendingDraft(fbUser.uid)) {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        await new Promise((resolve) => setTimeout(resolve, 350));
         profile = await fetchUserProfileFromFirestore(fbUser);
       }
 
+      // If still missing profile (!userDoc.exists()), NEVER trap in a Firestore diagnostic error screen.
+      // Route smoothly to the friendly role-selection / onboarding form.
       if (!profile) {
         StorageService.clearActiveWorkspaceMemory();
         setUserProfile(null);
@@ -136,30 +148,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         hasAdminClaim = false;
       }
 
-      const isAllowlistedSuperAdmin = isDefaultSuperAdminEmail(fbUser.email);
       const isSuperAdminAccount = isSuperAdminUser(profile);
 
+      // Allow allowlisted Super Admins and active admins/{uid} users direct access without blocking on
+      // emailVerified or server Custom Claim API failures; refresh claims asynchronously in background.
       if (isSuperAdminAccount && !hasAdminClaim) {
-        const claimCheck = await verifyCurrentUserAdminClaim();
-        hasAdminClaim = claimCheck.isAdmin;
-        // Allow default Super Admin emails (synchronized with HTQ Chemistry Hub) to operate directly
-        // via verified Firestore email rules even when Admin SDK custom claims API is unavailable.
-        if (!hasAdminClaim && !isAllowlistedSuperAdmin) {
-          StorageService.clearActiveWorkspaceMemory();
-          setUserProfile(null);
-          setIsAdminClaimVerified(false);
-          setAuthError(
-            claimCheck.errorMessage ||
-              'Tài khoản chưa được cấp quyền Super Admin hợp lệ.'
-          );
-          setAuthState('profile_read_error');
-          return;
-        }
+        void verifyCurrentUserAdminClaim()
+          .then((res) => {
+            if (res.isAdmin) {
+              setIsAdminClaimVerified(true);
+            }
+          })
+          .catch(() => {});
       }
 
-      setIsAdminClaimVerified(
-        hasAdminClaim || (isAllowlistedSuperAdmin && isSuperAdminAccount)
-      );
+      setIsAdminClaimVerified(hasAdminClaim || isSuperAdminAccount || isAllowlistedSuperAdmin);
       setUserProfile(profile);
 
       if (profile.status === 'locked') {
@@ -185,18 +188,50 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err) {
       console.error('[HQTest AuthContext] Failed to resolve user profile:', err);
       StorageService.clearActiveWorkspaceMemory();
-      setIsAdminClaimVerified(false);
       setPendingDraft(loadPendingDraft(fbUser.uid));
 
-      if (err instanceof ProfileAccessError) {
-        setAuthDiagnostic(err.diagnostic);
-        setAuthError(err.diagnostic.userMessage);
+      // Allowlisted Super Admins are never locked out by transient GET users/{uid} issues
+      if (isAllowlistedSuperAdmin && !isDebugMode) {
+        const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+        const fallbackAdmin: User = {
+          id: fbUser.uid,
+          uid: fbUser.uid,
+          email: cleanEmail,
+          name: (fbUser.displayName || '').trim() || cleanEmail.split('@')[0] || 'Super Admin HQTest',
+          role: 'super_admin',
+          status: 'approved',
+          approval_status: 'approved',
+          pilot_group: 'host_school',
+          createdAt: new Date().toISOString(),
+        };
+        setIsAdminClaimVerified(true);
+        setUserProfile(fallbackAdmin);
+        StorageService.setActiveWorkspaceUid(fbUser.uid);
+        setAuthState('authenticated');
+        return;
+      }
+
+      setIsAdminClaimVerified(false);
+
+      // Only show technical Firestore diagnostic screen when Super Admin debug flag is explicitly enabled
+      if (isDebugMode) {
+        if (err instanceof ProfileAccessError) {
+          setAuthDiagnostic(err.diagnostic);
+          setAuthError(err.diagnostic.userMessage);
+        } else {
+          setAuthError(mapFirebaseAuthError(err));
+        }
         setAuthState('profile_read_error');
         return;
       }
 
-      setAuthError(mapFirebaseAuthError(err));
-      setAuthState('profile_read_error');
+      // Regular users (teachers & students): NEVER block with FirestoreErrorDiagnostic!
+      // Guide them gracefully to the onboarding / profile completion screen with a friendly message.
+      setAuthDiagnostic(null);
+      setAuthError(
+        'Chưa tải được hồ sơ hiện tại. Vui lòng hoàn tất thông tin bên dưới hoặc nhấn thử lại.'
+      );
+      setAuthState('missing_profile');
     }
   }, []);
 
@@ -259,24 +294,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           classCode: draft.classCode,
         };
       } else {
-        return { success: false, errorMessage: 'Vui lòng điền thông tin hồ sơ để hoàn tất đồng bộ.' };
+        return { success: false, errorMessage: 'Vui lòng điền thông tin hồ sơ để hoàn tất.' };
       }
 
       try {
         const res = await syncUserProfileByUid(current, syncOpts);
         if (!res.success || !res.user) {
-          if (res.errorDiagnostic) {
+          if (res.errorDiagnostic && isSuperAdminDebugEnabled(current.email)) {
             setAuthDiagnostic(res.errorDiagnostic);
           }
           return {
             success: false,
-            errorMessage: res.errorMessage || 'Đồng bộ hồ sơ chưa thành công.',
-            errorDiagnostic: res.errorDiagnostic,
+            errorMessage: res.errorMessage || 'Chưa thể lưu hồ sơ. Vui lòng thử lại.',
+            errorDiagnostic: isSuperAdminDebugEnabled(current.email)
+              ? res.errorDiagnostic
+              : undefined,
           };
         }
 
         setAuthDiagnostic(null);
-        setPostSyncNotice('Đồng bộ hồ sơ thành công');
+        setPostSyncNotice('Hoàn tất hồ sơ thành công');
         setUserProfile(res.user);
         setPendingDraft(null);
         await resolveUserSession(auth?.currentUser || current);
@@ -291,6 +328,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     },
     [firebaseUser, resolveUserSession]
   );
+
+  const quickInitDefaultStudent = useCallback(async () => {
+    const current = auth?.currentUser || firebaseUser;
+    if (!current) {
+      return { success: false, errorMessage: 'Không tìm thấy phiên đăng nhập Firebase hiện tại.' };
+    }
+    const res = await autoInitializeDefaultStudentProfile(current);
+    if (!res.success || !res.user) {
+      return {
+        success: false,
+        errorMessage: res.errorMessage || 'Không thể khởi tạo hồ sơ Học sinh mặc định.',
+      };
+    }
+    setAuthDiagnostic(null);
+    setPostSyncNotice('Đã khởi tạo hồ sơ Học sinh mặc định');
+    setUserProfile(res.user);
+    setPendingDraft(null);
+    await resolveUserSession(auth?.currentUser || current);
+    return {
+      success: true,
+      user: res.user,
+    };
+  }, [firebaseUser, resolveUserSession]);
 
   const setLocalUpdatedProfile = useCallback((profile: User) => {
     setUserProfile(profile);
@@ -322,6 +382,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearPostSyncNotice,
         refreshProfile,
         retrySyncMissingProfile,
+        quickInitDefaultStudent,
         setLocalUpdatedProfile,
         logout,
       }}

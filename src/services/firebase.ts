@@ -36,6 +36,10 @@ function cleanEnvStr(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
 }
 
+export const DEFAULT_FIRESTORE_DATABASE_ID =
+  cleanEnvStr(firebaseConfig.firestoreDatabaseId) ||
+  'ai-studio-chemtest-2d596eaa-de9e-460a-8554-f85091b4622e';
+
 function resolveFirebaseConfig() {
   const env = (typeof import.meta !== 'undefined' ? (import.meta as any).env : {}) || {};
   const envProjectId = cleanEnvStr(env.VITE_FIREBASE_PROJECT_ID);
@@ -44,17 +48,17 @@ function resolveFirebaseConfig() {
     cleanEnvStr(env.VITE_FIREBASE_DATABASE_ID) ||
     cleanEnvStr(env.VITE_FIREBASE_FIRESTORE_DATABASE_ID);
 
-  // Only inherit bundled named firestoreDatabaseId when pointing to the bundled project
+  // Always target the configured named Firestore database ID for this project
   const resolvedDatabaseId =
     envDatabaseId ||
-    (resolvedProjectId === firebaseConfig.projectId ? firebaseConfig.firestoreDatabaseId : '');
+    (resolvedProjectId === firebaseConfig.projectId ? DEFAULT_FIRESTORE_DATABASE_ID : '');
 
   return {
     projectId: resolvedProjectId,
     appId: cleanEnvStr(env.VITE_FIREBASE_APP_ID) || firebaseConfig.appId,
     apiKey: cleanEnvStr(env.VITE_FIREBASE_API_KEY) || firebaseConfig.apiKey,
     authDomain: cleanEnvStr(env.VITE_FIREBASE_AUTH_DOMAIN) || firebaseConfig.authDomain,
-    firestoreDatabaseId: resolvedDatabaseId,
+    firestoreDatabaseId: resolvedDatabaseId || DEFAULT_FIRESTORE_DATABASE_ID,
     storageBucket: cleanEnvStr(env.VITE_FIREBASE_STORAGE_BUCKET) || firebaseConfig.storageBucket,
     messagingSenderId: cleanEnvStr(env.VITE_FIREBASE_MESSAGING_SENDER_ID) || firebaseConfig.messagingSenderId,
     measurementId: firebaseConfig.measurementId || '',
@@ -72,9 +76,7 @@ try {
     throw new Error('Thiếu cấu hình Firebase (apiKey / projectId / appId).');
   }
   app = getApps().length > 0 ? getApp() : initializeApp(resolvedConfig);
-  db = resolvedConfig.firestoreDatabaseId
-    ? getFirestore(app, resolvedConfig.firestoreDatabaseId)
-    : getFirestore(app);
+  db = getFirestore(app, resolvedConfig.firestoreDatabaseId);
   auth = getAuth(app);
 } catch (initErr) {
   firebaseInitError = initErr instanceof Error ? initErr.message : String(initErr);

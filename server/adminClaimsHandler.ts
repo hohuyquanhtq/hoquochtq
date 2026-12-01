@@ -10,6 +10,7 @@ import {
 export const ALLOWED_SUPER_ADMIN_EMAILS = [
   'hohuyquanhtq@gmail.com',
   'hochivienhtq@gmail.com',
+  'quocnbkqn@gmail.com',
 ] as const;
 export const ALLOWED_INITIAL_ADMIN_EMAIL = ALLOWED_SUPER_ADMIN_EMAILS[0];
 
@@ -121,12 +122,10 @@ export async function handleSetAdminClaims(req: ApiRequest): Promise<ApiResponse
 
   let decodedUid = '';
   let decodedEmail = '';
-  let decodedEmailVerified = false;
   try {
     const decoded = await adminState.auth.verifyIdToken(idToken);
     decodedUid = (decoded.uid || '').trim();
     decodedEmail = (decoded.email || '').trim().toLowerCase();
-    decodedEmailVerified = decoded.email_verified === true;
   } catch (err) {
     logFirebaseAdminEvent({
       api: 'POST /api/admin/set-claims',
@@ -167,27 +166,16 @@ export async function handleSetAdminClaims(req: ApiRequest): Promise<ApiResponse
   }
 
   const recordEmail = (authUserRecord.email || '').trim().toLowerCase();
-  const isVerifiedSuperAdminEmail =
-    decodedEmailVerified &&
-    authUserRecord.emailVerified === true &&
+  const isAllowlistedSuperAdmin =
+    Boolean(recordEmail) &&
     decodedEmail === recordEmail &&
     isAllowedSuperAdminEmail(recordEmail);
 
   const isMatchedInitialUid = Boolean(initialAdminUid && decodedUid === initialAdminUid);
 
-  if (!isVerifiedSuperAdminEmail && !isMatchedInitialUid) {
-    return {
-      status: 403,
-      body: {
-        ok: false,
-        code: 'EMAIL_NOT_AUTHORIZED',
-        error: `Tài khoản không nằm trong danh sách Super Admin mặc định (${ALLOWED_SUPER_ADMIN_EMAILS.join(', ')}) hoặc chưa xác minh email.`,
-      },
-    };
-  }
-
-  // For non-allowlisted UIDs, still require active admins/{uid} marker
-  if (!isVerifiedSuperAdminEmail) {
+  // Also check admins/{uid} with isActive === true (supports non-allowlisted admins & email/password sign-in without email_verified gate)
+  let hasActiveAdminDoc = false;
+  if (!isAllowlistedSuperAdmin) {
     let adminDocSnap;
     try {
       adminDocSnap = await adminState.db.collection('admins').doc(decodedUid).get();
@@ -211,52 +199,26 @@ export async function handleSetAdminClaims(req: ApiRequest): Promise<ApiResponse
       };
     }
 
-    if (!adminDocSnap.exists) {
-      return {
-        status: 403,
-        body: {
-          ok: false,
-          code: 'ADMIN_DOC_NOT_FOUND',
-          error: `Không tìm thấy document admins/${decodedUid} trên Cloud Firestore.`,
-        },
-      };
+    if (adminDocSnap.exists) {
+      const adminData = (adminDocSnap.data() || {}) as Record<string, unknown>;
+      const docEmail =
+        typeof adminData.email === 'string' ? adminData.email.trim().toLowerCase() : '';
+      const emailMatches = !docEmail || docEmail === recordEmail;
+      const roleValid = adminData.role === 'admin' || adminData.role === 'super_admin';
+      const isActive = adminData.isActive === true || adminData.active === true;
+      hasActiveAdminDoc = emailMatches && roleValid && isActive;
     }
+  }
 
-    const adminData = (adminDocSnap.data() || {}) as Record<string, unknown>;
-    const docEmail =
-      typeof adminData.email === 'string' ? adminData.email.trim().toLowerCase() : '';
-    if (docEmail && !isAllowedSuperAdminEmail(docEmail)) {
-      return {
-        status: 403,
-        body: {
-          ok: false,
-          code: 'ADMIN_DOC_EMAIL_MISMATCH',
-          error: 'Email trong document admins/{uid} không khớp quản trị viên hợp lệ.',
-        },
-      };
-    }
-
-    if (adminData.role !== 'admin' && adminData.role !== 'super_admin') {
-      return {
-        status: 403,
-        body: {
-          ok: false,
-          code: 'ADMIN_ROLE_INVALID',
-          error: 'Quyền không hợp lệ: trường role trong admins/{uid} không phải "super_admin" hoặc "admin".',
-        },
-      };
-    }
-
-    if (adminData.isActive !== true) {
-      return {
-        status: 403,
-        body: {
-          ok: false,
-          code: 'ADMIN_INACTIVE',
-          error: 'Tài khoản quản trị chưa được kích hoạt (isActive != true) trong admins/{uid}.',
-        },
-      };
-    }
+  if (!isAllowlistedSuperAdmin && !hasActiveAdminDoc && !isMatchedInitialUid) {
+    return {
+      status: 403,
+      body: {
+        ok: false,
+        code: 'EMAIL_NOT_AUTHORIZED',
+        error: `Tài khoản không thuộc danh sách Super Admin mặc định (${ALLOWED_SUPER_ADMIN_EMAILS.join(', ')}) và chưa được kích hoạt trong admins/${decodedUid}.`,
+      },
+    };
   }
 
   const nextClaims = {

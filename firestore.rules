@@ -42,17 +42,16 @@ service cloud.firestore {
 
     function isDefaultSuperAdminEmail() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && request.auth.token.email.lower() in [
           'hohuyquanhtq@gmail.com',
-          'hochivienhtq@gmail.com'
+          'hochivienhtq@gmail.com',
+          'quocnbkqn@gmail.com'
         ];
     }
 
     function hasActiveAdminMarker() {
       return isSignedIn()
-        && request.auth.token.email_verified == true
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && (!('uid' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)
           || get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.uid == request.auth.uid)
