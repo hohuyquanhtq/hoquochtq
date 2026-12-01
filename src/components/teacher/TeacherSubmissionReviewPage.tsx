@@ -43,7 +43,29 @@ export interface TeacherSubmissionReviewPageProps {
   onBackToStudentList: () => void;
 }
 
-type QuestionFilter = 'all' | QuestionResultStatus;
+type QuestionFilterStatus = 'all' | 'wrong' | 'correct' | 'partial';
+
+const SCORE_EPSILON = 1e-6;
+
+function isQuestionFullyCorrect(q: SubmissionQuestionSnapshot): boolean {
+  if (typeof q.maxScore === 'number' && q.maxScore > 0) {
+    return q.earnedScore >= q.maxScore - SCORE_EPSILON;
+  }
+  return q.status === 'correct';
+}
+
+function isQuestionPartial(q: SubmissionQuestionSnapshot): boolean {
+  return (
+    typeof q.maxScore === 'number' &&
+    q.maxScore > 0 &&
+    q.earnedScore > SCORE_EPSILON &&
+    q.earnedScore < q.maxScore - SCORE_EPSILON
+  );
+}
+
+function isQuestionWrong(q: SubmissionQuestionSnapshot): boolean {
+  return q.earnedScore <= SCORE_EPSILON || !isQuestionFullyCorrect(q);
+}
 
 function formatDuration(seconds: number): string {
   const safe = Math.max(0, Math.round(seconds || 0));
@@ -119,7 +141,7 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
   isAdmin = false,
   onBackToStudentList,
 }) => {
-  const [statusFilter, setStatusFilter] = useState<QuestionFilter>('all');
+  const [filterStatus, setFilterStatus] = useState<QuestionFilterStatus>('all');
   const [snapshot, setSnapshot] = useState<SubmissionSnapshotRecord | null>(null);
   const [examModifiedAfterAttempt, setExamModifiedAfterAttempt] = useState(false);
   const [isLegacyReconstructed, setIsLegacyReconstructed] = useState(false);
@@ -129,7 +151,7 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
   const [highlightedOrder, setHighlightedOrder] = useState<number | null>(null);
 
   useEffect(() => {
-    setStatusFilter('all');
+    setFilterStatus('all');
     setHighlightedOrder(null);
   }, [submission.id]);
 
@@ -227,6 +249,8 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
         totalQuestions: 0,
         correctCount: 0,
         wrongCount: 0,
+        wrongFilterCount: 0,
+        partialCount: 0,
         unansweredCount: 0,
         accuracyPercent: 0,
         wrongOrders: [] as number[],
@@ -235,7 +259,9 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
     }
 
     const questions = snapshot.questionResults || [];
-    const correctCount = questions.filter((q) => q.status === 'correct').length;
+    const correctCount = questions.filter((q) => isQuestionFullyCorrect(q)).length;
+    const partialCount = questions.filter((q) => isQuestionPartial(q)).length;
+    const wrongFilterCount = questions.filter((q) => isQuestionWrong(q)).length;
     const wrongOrders = questions.filter((q) => q.status === 'incorrect').map((q) => q.orderIndex);
     const unansweredOrders = questions
       .filter((q) => q.status === 'unanswered')
@@ -248,6 +274,8 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
       totalQuestions,
       correctCount,
       wrongCount: wrongOrders.length,
+      wrongFilterCount,
+      partialCount,
       unansweredCount: unansweredOrders.length,
       accuracyPercent,
       wrongOrders,
@@ -258,17 +286,19 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
   const filteredQuestions = useMemo(() => {
     if (!snapshot) return [];
     const list = snapshot.questionResults || [];
-    if (statusFilter === 'all') return list;
-    return list.filter((q) => q.status === statusFilter);
-  }, [snapshot, statusFilter]);
+    if (filterStatus === 'all') return list;
+    if (filterStatus === 'correct') return list.filter((q) => isQuestionFullyCorrect(q));
+    if (filterStatus === 'partial') return list.filter((q) => isQuestionPartial(q));
+    return list.filter((q) => isQuestionWrong(q));
+  }, [snapshot, filterStatus]);
 
   const jumpToQuestion = (orderIndex: number) => {
-    setStatusFilter('all');
+    setFilterStatus((prev) => (prev === 'all' || prev === 'wrong' ? prev : 'wrong'));
     setHighlightedOrder(orderIndex);
     setTimeout(() => {
       const el = document.getElementById(`teacher-review-q-${orderIndex}`);
       el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }, 50);
+    }, 60);
     setTimeout(() => {
       setHighlightedOrder((prev) => (prev === orderIndex ? null : prev));
     }, 2200);
@@ -473,50 +503,6 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                 <Award className="w-4 h-4 text-teal-600" />
                 <span>Tổng hợp kết quả bài làm ({metrics.totalQuestions} câu hỏi)</span>
               </h2>
-
-              {/* 4 Required Status Filter Buttons */}
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                {(
-                  [
-                    {
-                      id: 'all',
-                      label: `TẤT CẢ CÂU HỎI (${metrics.totalQuestions})`,
-                      activeClass: 'bg-slate-900 text-white border-slate-900',
-                    },
-                    {
-                      id: 'incorrect',
-                      label: `CÂU TRẢ LỜI SAI (${metrics.wrongCount})`,
-                      activeClass: 'bg-rose-600 text-white border-rose-600',
-                    },
-                    {
-                      id: 'unanswered',
-                      label: `CÂU CHƯA TRẢ LỜI (${metrics.unansweredCount})`,
-                      activeClass: 'bg-slate-700 text-white border-slate-700',
-                    },
-                    {
-                      id: 'correct',
-                      label: `CÂU TRẢ LỜI ĐÚNG (${metrics.correctCount})`,
-                      activeClass: 'bg-emerald-600 text-white border-emerald-600',
-                    },
-                  ] as const
-                ).map((btn) => {
-                  const isActive = statusFilter === btn.id;
-                  return (
-                    <button
-                      key={btn.id}
-                      type="button"
-                      onClick={() => setStatusFilter(btn.id)}
-                      className={`px-3.5 py-2 rounded-xl border font-bold tracking-wide transition-colors tabular-nums ${
-                        isActive
-                          ? btn.activeClass
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      }`}
-                    >
-                      {btn.label}
-                    </button>
-                  );
-                })}
-              </div>
             </div>
 
             {/* 5 Summary Stat Boxes */}
@@ -626,24 +612,113 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
 
           {/* Per-Question Detailed Breakdown */}
           <section className="space-y-4">
-            <div className="flex items-center justify-between gap-2 px-1">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-2">
-                <FileText className="w-4 h-4 text-blue-600" />
-                <span>
-                  Chi tiết toàn bộ bài làm ({filteredQuestions.length} câu đang hiển thị)
+            <div className="bg-white border border-slate-200 rounded-2xl px-4 py-3.5 sm:px-5 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-xs sm:text-sm font-extrabold uppercase tracking-wider text-slate-800 flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                  <span>CHI TIẾT BÀI LÀM</span>
+                </h2>
+                <span className="text-xs font-semibold text-slate-500 bg-slate-100 border border-slate-200/80 px-2.5 py-0.5 rounded-lg tabular-nums">
+                  Đang hiển thị {filteredQuestions.length}/{metrics.totalQuestions} câu
                 </span>
-              </h2>
+              </div>
+
+              {/* Status Filter Tabs */}
+              <div
+                className="flex flex-wrap items-center gap-2 text-xs"
+                role="tablist"
+                aria-label="Lọc câu hỏi theo trạng thái bài làm"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filterStatus === 'all'}
+                  onClick={() => setFilterStatus('all')}
+                  className={`px-3 py-1.5 rounded-xl border font-bold transition-all tabular-nums ${
+                    filterStatus === 'all'
+                      ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Tất cả ({metrics.totalQuestions} câu)
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filterStatus === 'wrong'}
+                  onClick={() => setFilterStatus('wrong')}
+                  className={`px-3 py-1.5 rounded-xl border font-bold transition-all tabular-nums ${
+                    filterStatus === 'wrong'
+                      ? 'bg-rose-50 text-rose-700 border-rose-300 ring-1 ring-rose-200 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50/70 hover:text-rose-700 hover:border-rose-200'
+                  }`}
+                >
+                  ✕ Câu sai ({metrics.wrongFilterCount})
+                </button>
+
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={filterStatus === 'correct'}
+                  onClick={() => setFilterStatus('correct')}
+                  className={`px-3 py-1.5 rounded-xl border font-bold transition-all tabular-nums ${
+                    filterStatus === 'correct'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-300 ring-1 ring-emerald-200 shadow-2xs'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50/70 hover:text-emerald-700 hover:border-emerald-200'
+                  }`}
+                >
+                  ✓ Câu đúng ({metrics.correctCount})
+                </button>
+
+                {metrics.partialCount > 0 && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={filterStatus === 'partial'}
+                    onClick={() => setFilterStatus('partial')}
+                    className={`px-3 py-1.5 rounded-xl border font-bold transition-all tabular-nums ${
+                      filterStatus === 'partial'
+                        ? 'bg-amber-50 text-amber-800 border-amber-300 ring-1 ring-amber-200 shadow-2xs'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-amber-50/70 hover:text-amber-800 hover:border-amber-200'
+                    }`}
+                  >
+                    ⚠ Đúng 1 phần ({metrics.partialCount})
+                  </button>
+                )}
+              </div>
             </div>
 
             {filteredQuestions.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-2xl p-10 text-center space-y-3">
-                <p className="text-sm font-semibold text-slate-600">
-                  Không có câu hỏi nào thuộc nhóm bộ lọc đã chọn.
-                </p>
+              <div
+                className={`border rounded-2xl p-10 text-center space-y-3 ${
+                  filterStatus === 'wrong'
+                    ? 'bg-emerald-50/60 border-emerald-200'
+                    : 'bg-white border-slate-200'
+                }`}
+              >
+                {filterStatus === 'wrong' ? (
+                  <>
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto">
+                      <CheckCircle2 className="w-6 h-6" />
+                    </div>
+                    <p className="text-sm sm:text-base font-bold text-emerald-900">
+                      Tuyệt vời! Học sinh không làm sai câu nào.
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-sm font-semibold text-slate-600">
+                    {filterStatus === 'correct'
+                      ? 'Học sinh chưa có câu nào đạt điểm tối đa.'
+                      : filterStatus === 'partial'
+                      ? 'Không có câu hỏi nào đúng một phần.'
+                      : 'Không có câu hỏi nào thuộc nhóm bộ lọc đã chọn.'}
+                  </p>
+                )}
                 <button
                   type="button"
-                  onClick={() => setStatusFilter('all')}
-                  className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold"
+                  onClick={() => setFilterStatus('all')}
+                  className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold transition-colors"
                 >
                   Hiển thị tất cả câu hỏi
                 </button>
@@ -667,17 +742,21 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                   ...correctIdsFromOptions,
                 ]);
 
-                const borderClass =
-                  q.status === 'correct'
-                    ? 'border-emerald-300'
-                    : q.status === 'unanswered'
-                    ? 'border-slate-300'
-                    : 'border-rose-300';
+                const isPartial = isQuestionPartial(q);
+                const isFullyCorrect = isQuestionFullyCorrect(q);
+
+                const borderClass = isFullyCorrect
+                  ? 'border-emerald-300'
+                  : isPartial
+                  ? 'border-amber-300'
+                  : q.status === 'unanswered'
+                  ? 'border-slate-300'
+                  : 'border-rose-300';
 
                 const ringClass =
                   highlightedOrder === q.orderIndex ? 'ring-4 ring-teal-400/60' : '';
 
-                const resultLabel = getStatusResultLabel(q.status);
+                const resultLabel = isPartial ? 'ĐÚNG 1 PHẦN' : getStatusResultLabel(q.status);
 
                 return (
                   <article
@@ -711,10 +790,20 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                       </div>
 
                       <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0 tabular-nums">
-                        {q.status === 'correct' ? (
+                        {isFullyCorrect ? (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-extrabold">
                             <CheckCircle2 className="w-4 h-4 text-emerald-700" />
                             <span>ĐÚNG</span>
+                          </span>
+                        ) : isPartial ? (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-100 text-amber-900 border border-amber-300 text-xs font-extrabold">
+                            <AlertTriangle className="w-4 h-4 text-amber-700" />
+                            <span>
+                              {q.type === 'part2_true_false' &&
+                              typeof q.correctStatementsCount === 'number'
+                                ? `ĐÚNG 1 PHẦN (${q.correctStatementsCount}/${q.totalStatementsCount || 4} ý)`
+                                : 'ĐÚNG 1 PHẦN'}
+                            </span>
                           </span>
                         ) : q.status === 'unanswered' ? (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-slate-100 text-slate-700 border border-slate-300 text-xs font-extrabold">
@@ -724,13 +813,7 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                         ) : (
                           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-rose-100 text-rose-900 border border-rose-300 text-xs font-extrabold">
                             <XCircle className="w-4 h-4 text-rose-700" />
-                            <span>
-                              {q.type === 'part2_true_false' &&
-                              typeof q.correctStatementsCount === 'number' &&
-                              q.correctStatementsCount > 0
-                                ? `SAI (đúng ${q.correctStatementsCount}/${q.totalStatementsCount || 4} ý)`
-                                : 'SAI'}
-                            </span>
+                            <span>SAI</span>
                           </span>
                         )}
 
@@ -955,8 +1038,10 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                             <span className="font-semibold text-slate-600">Kết quả: </span>
                             <span
                               className={`font-extrabold ${
-                                q.status === 'correct'
+                                isFullyCorrect
                                   ? 'text-emerald-700'
+                                  : isPartial
+                                  ? 'text-amber-700'
                                   : q.status === 'unanswered'
                                   ? 'text-slate-600'
                                   : 'text-rose-700'
