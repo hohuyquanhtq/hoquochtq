@@ -20,6 +20,7 @@ interface ExamManagerProps {
   onTogglePublish: (examId: string) => void;
   onDeleteExam: (examId: string) => void;
   onExamUpdated?: (updatedExam: Exam) => void;
+  onSubmissionsRegraded?: (updatedSubs: StudentSubmission[]) => void;
   onSaveFolders?: (folders: Folder[]) => void;
   onCreateFolder?: (input: { name: string; parentId: string | null; description?: string }) => Promise<void>;
   onRenameFolder?: (folder: Folder, updates: { name: string; description?: string }) => Promise<void>;
@@ -51,6 +52,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({
   onTogglePublish,
   onDeleteExam,
   onExamUpdated,
+  onSubmissionsRegraded,
   onSaveFolders,
   onCreateFolder,
   onRenameFolder,
@@ -78,6 +80,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({
       onTogglePublish={onTogglePublish}
       onDeleteExam={onDeleteExam}
       onExamUpdated={onExamUpdated}
+      onSubmissionsRegraded={onSubmissionsRegraded}
       onSaveFolders={onSaveFolders}
       onCreateFolder={onCreateFolder}
       onRenameFolder={onRenameFolder}

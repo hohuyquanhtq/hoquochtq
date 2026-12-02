@@ -636,6 +636,23 @@ export default function App() {
     setExams(StorageService.getExams(activeUid));
   };
 
+  const handleSubmissionsRegraded = (regradedSubs: StudentSubmission[]) => {
+    if (!activeUid || !Array.isArray(regradedSubs) || regradedSubs.length === 0) return;
+    const updatedById = new Map(regradedSubs.map((s) => [s.id, s]));
+    setSubmissions((prev) => {
+      const merged = prev.map((sub) => updatedById.get(sub.id) || sub);
+      // Include any cloud-regraded submissions not yet in local state
+      const existingIds = new Set(merged.map((s) => s.id));
+      for (const s of regradedSubs) {
+        if (!existingIds.has(s.id)) {
+          merged.push(s);
+        }
+      }
+      StorageService.saveSubmissions(merged, activeUid);
+      return merged;
+    });
+  };
+
   const handleToggleExamPublish = (examId: string) => {
     if (!activeUid) return;
     const updated = exams.map((e) =>
@@ -1961,6 +1978,7 @@ export default function App() {
                 onTakeExamAsPreview={(ex) => handleStartExam(ex, userProfile.name, 'Giáo viên xem thử', activeUid)}
                 onTogglePublish={handleToggleExamPublish}
                 onExamUpdated={handleExamUpdated}
+                onSubmissionsRegraded={handleSubmissionsRegraded}
                 onCreateFolder={handleCreateFolder}
                 onRenameFolder={handleRenameFolder}
                 onMoveFolder={handleMoveFolder}

@@ -1323,19 +1323,22 @@ service cloud.firestore {
         );
       allow update: if isValidId(submissionId)
         && isValidSubmission(incoming())
-        && (isAdmin() || (isActiveTeacher() && isOwner(existing().ownerId) && existing().status != 'completed'))
+        && (isAdmin() || (isActiveTeacher() && isOwner(existing().ownerId)))
         && incoming().id == existing().id
         && incoming().examId == existing().examId
         && incoming().examCode == existing().examCode
+        && incoming().studentId == existing().studentId
         && incoming().createdAt == existing().createdAt
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
             'ownerId', 'part1Score', 'part2Score', 'part3Score', 'totalScore',
-            'correctQuestionsCount', 'status'
+            'totalQuestions', 'correctQuestionsCount', 'wrongQuestionsCount',
+            'unansweredQuestionsCount', 'examVersionUpdatedAt', 'hasSubmissionSnapshot', 'status'
           ])) ||
           (incoming().ownerId == existing().ownerId && incoming().diff(existing()).affectedKeys().hasOnly([
             'part1Score', 'part2Score', 'part3Score', 'totalScore',
-            'correctQuestionsCount', 'status'
+            'totalQuestions', 'correctQuestionsCount', 'wrongQuestionsCount',
+            'unansweredQuestionsCount', 'examVersionUpdatedAt', 'hasSubmissionSnapshot', 'status'
           ]))
         );
       allow delete: if isValidId(submissionId) && (
@@ -1357,11 +1360,28 @@ service cloud.firestore {
         && incoming().submissionId == submissionId
         && ((isActiveTeacher() && incoming().ownerId == request.auth.uid) || isAdmin());
       allow update: if isValidId(submissionId)
-        && isAdmin()
         && isValidSubmissionSnapshot(incoming())
         && incoming().id == existing().id
         && incoming().submissionId == existing().submissionId
-        && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId']);
+        && incoming().examId == existing().examId
+        && incoming().studentId == existing().studentId
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ownerId', 'examTitle', 'examVersionUpdatedAt', 'part1Score', 'part2Score',
+            'part3Score', 'totalScore', 'maxPossibleScore', 'totalQuestions',
+            'correctQuestionsCount', 'wrongQuestionsCount', 'unansweredQuestionsCount',
+            'status', 'isLegacyReconstructed', 'capturedAt', 'questionResults', 'serverCapturedAt'
+          ])) ||
+          (isActiveTeacher()
+            && isOwner(existing().ownerId)
+            && incoming().ownerId == existing().ownerId
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'examTitle', 'examVersionUpdatedAt', 'part1Score', 'part2Score',
+              'part3Score', 'totalScore', 'maxPossibleScore', 'totalQuestions',
+              'correctQuestionsCount', 'wrongQuestionsCount', 'unansweredQuestionsCount',
+              'status', 'isLegacyReconstructed', 'capturedAt', 'questionResults', 'serverCapturedAt'
+            ]))
+        );
       allow delete: if isValidId(submissionId) && (
         (isActiveTeacher() && isOwner(existing().ownerId)) || isAdmin()
       );

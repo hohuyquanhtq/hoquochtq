@@ -12,6 +12,7 @@ import {
   Edit3,
   ExternalLink,
   FileCheck,
+  FileCheck2,
   Folder as FolderIcon,
   FolderInput,
   FolderOpen,
@@ -68,6 +69,7 @@ import {
 import { exportPrintReadyExamWithAnswersDocx } from '../../services/sampleWordTemplateService';
 import { ExamShareModal } from '../common/ExamShareModal';
 import { ExamSecurityModal } from './ExamSecurityModal';
+import { QuickEditAnswerModal } from './QuickEditAnswerModal';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 
 export interface ExamFolderExplorerProps {
@@ -88,6 +90,7 @@ export interface ExamFolderExplorerProps {
   onTogglePublish: (examId: string) => void;
   onDeleteExam: (examId: string) => void;
   onExamUpdated?: (updatedExam: Exam) => void;
+  onSubmissionsRegraded?: (updatedSubs: StudentSubmission[]) => void;
   onSaveFolders?: (folders: Folder[]) => void;
   onCreateFolder?: (input: { name: string; parentId: string | null; description?: string }) => Promise<void>;
   onRenameFolder?: (folder: Folder, updates: { name: string; description?: string }) => Promise<void>;
@@ -119,6 +122,7 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
   onTogglePublish,
   onDeleteExam,
   onExamUpdated,
+  onSubmissionsRegraded,
   onSaveFolders,
   onCreateFolder,
   onRenameFolder,
@@ -156,6 +160,7 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
   const [copiedLinkId, setCopiedLinkId] = useState<string | null>(null);
   const [activeShareExam, setActiveShareExam] = useState<Exam | null>(null);
   const [activeSecurityExam, setActiveSecurityExam] = useState<Exam | null>(null);
+  const [activeQuickEditExam, setActiveQuickEditExam] = useState<Exam | null>(null);
   const [exportingWordExamId, setExportingWordExamId] = useState<string | null>(null);
   const [proposingShareExamId, setProposingShareExamId] = useState<string | null>(null);
   const [toastState, setToastState] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -1085,6 +1090,16 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
 
             <button
               type="button"
+              onClick={() => setActiveQuickEditExam(exam)}
+              title="Xem toàn bộ đề thi, hướng dẫn giải và chỉnh sửa nhanh đáp án"
+              className="min-h-[38px] px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50/70 hover:bg-indigo-100 hover:border-indigo-300 text-indigo-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <FileCheck2 className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Xem &amp; Sửa đáp án</span>
+            </button>
+
+            <button
+              type="button"
               disabled={isExportingThisWord}
               onClick={() => void handleExportExamWord()}
               title="Xuất đề thi chuẩn in A4 kèm bảng đáp án (.docx)"
@@ -1843,6 +1858,36 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
         onExamUpdated={(updatedExam) => {
           onExamUpdated?.(updatedExam);
         }}
+      />
+
+      {/* Quick Review & Edit Answers Modal */}
+      <QuickEditAnswerModal
+        isOpen={!!activeQuickEditExam}
+        exam={
+          activeQuickEditExam
+            ? exams.find((e) => e.id === activeQuickEditExam.id) || activeQuickEditExam
+            : null
+        }
+        examSubmissions={
+          activeQuickEditExam
+            ? submissions.filter(
+                (s) =>
+                  s.examId === activeQuickEditExam.id ||
+                  (s.examCode &&
+                    activeQuickEditExam.code &&
+                    normalizeExamCode(s.examCode) === normalizeExamCode(activeQuickEditExam.code))
+              )
+            : []
+        }
+        currentUserId={currentUserId}
+        onClose={() => setActiveQuickEditExam(null)}
+        onSaved={({ updatedExam, regradedSubmissions }) => {
+          onExamUpdated?.(updatedExam);
+          if (regradedSubmissions && regradedSubmissions.length > 0) {
+            onSubmissionsRegraded?.(regradedSubmissions);
+          }
+        }}
+        onShowToast={(msg, type) => showToast(msg, type)}
       />
     </div>
   );
