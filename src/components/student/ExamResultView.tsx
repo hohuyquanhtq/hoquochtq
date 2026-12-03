@@ -45,6 +45,42 @@ function examHasHydratedAnswerKeys(exam?: Exam): boolean {
   );
 }
 
+function cleanInlineOptionText(text?: string): string {
+  return (text || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+function formatInlineMcqSummary(
+  optionIds: string[],
+  options: Array<{ id: string; text: string }> | undefined,
+  keyColorClass: string
+): React.ReactNode {
+  if (optionIds.length === 0) {
+    return <span className="font-semibold text-slate-500">Chưa trả lời</span>;
+  }
+  const optMap = new Map((options || []).map((o) => [o.id, o.text]));
+  return (
+    <span className="inline-flex flex-wrap items-baseline gap-x-2 gap-y-1">
+      {optionIds.map((id, idx) => {
+        const cleanText = cleanInlineOptionText(optMap.get(id));
+        return (
+          <span key={id} className="inline-flex items-baseline gap-1">
+            <span className={`font-semibold ${keyColorClass}`}>{id}.</span>
+            {cleanText ? (
+              <span className="text-slate-800">
+                <ChemRenderer text={cleanText} inline />
+              </span>
+            ) : null}
+            {idx < optionIds.length - 1 ? <span className="text-slate-400">;</span> : null}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
 export const ExamResultView: React.FC<ExamResultViewProps> = ({
   submission,
   exam,
@@ -419,41 +455,85 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
 
                   {/* Part I Options with Choice Verification */}
                   {(q.type === 'part1_single_choice' || q.type === 'part1_multiple_choice') && q.options && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs pt-1">
-                      {q.options.map((opt) => {
-                        const isStudentChoice = q.type === 'part1_multiple_choice'
-                          ? multiStudentIds.includes(opt.id)
-                          : studentAns?.selectedOptionId === opt.id;
-                        const isCorrectKey = q.type === 'part1_multiple_choice'
-                          ? multiCorrectIds.includes(opt.id)
-                          : q.correctOptionId === opt.id;
+                    <div className="space-y-3 pt-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        {q.options.map((opt) => {
+                          const isStudentChoice = q.type === 'part1_multiple_choice'
+                            ? multiStudentIds.includes(opt.id)
+                            : studentAns?.selectedOptionId === opt.id;
+                          const isCorrectKey = q.type === 'part1_multiple_choice'
+                            ? multiCorrectIds.includes(opt.id)
+                            : q.correctOptionId === opt.id;
 
-                        let style = 'bg-slate-50 border-slate-200 text-slate-700';
-                        if (isCorrectKey) {
-                          style = 'bg-emerald-50 border-emerald-400 font-bold text-emerald-900';
-                        } else if (isStudentChoice && !isCorrectKey) {
-                          style = 'bg-rose-50 border-rose-300 text-rose-800 line-through';
-                        }
+                          let style = 'bg-slate-50 border-slate-200 text-slate-700';
+                          if (isCorrectKey) {
+                            style = 'bg-emerald-50 border-emerald-400 font-bold text-emerald-900';
+                          } else if (isStudentChoice && !isCorrectKey) {
+                            style = 'bg-rose-50 border-rose-300 text-rose-800 line-through';
+                          }
 
-                        return (
-                          <div key={opt.id} className={`p-2.5 rounded-xl border flex items-start gap-2 ${style}`}>
-                            <span className="font-bold">{opt.id}.</span>
-                            <div className="flex-1">
-                              <ChemRenderer text={opt.text} />
+                          return (
+                            <div key={opt.id} className={`p-2.5 rounded-xl border flex items-start gap-2 ${style}`}>
+                              <span className="font-bold">{opt.id}.</span>
+                              <div className="flex-1">
+                                <ChemRenderer text={opt.text} />
+                              </div>
+                              {isCorrectKey && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-900 font-bold shrink-0">
+                                  Đáp án đúng
+                                </span>
+                              )}
+                              {isStudentChoice && !isCorrectKey && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 font-bold shrink-0">
+                                  Bạn chọn
+                                </span>
+                              )}
                             </div>
-                            {isCorrectKey && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-200 text-emerald-900 font-bold">
-                                Đáp án đúng
-                              </span>
-                            )}
-                            {isStudentChoice && !isCorrectKey && (
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-200 text-rose-900 font-bold">
-                                Bạn chọn
-                              </span>
-                            )}
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
+                      </div>
+
+                      {/* Clean Inline Answer Summary */}
+                      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-1.5 text-sm">
+                        <div className="flex flex-wrap items-baseline gap-1.5">
+                          <span className="text-slate-600 shrink-0">Đáp án bạn chọn:</span>
+                          {formatInlineMcqSummary(
+                            multiStudentIds,
+                            q.options,
+                            isQuestionCorrect
+                              ? 'text-emerald-700'
+                              : multiStudentIds.length === 0
+                              ? 'text-slate-500'
+                              : 'text-rose-700'
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-baseline gap-1.5">
+                          <span className="text-slate-600 shrink-0">Đáp án đúng:</span>
+                          {multiCorrectIds.length > 0 ? (
+                            formatInlineMcqSummary(multiCorrectIds, q.options, 'text-emerald-700')
+                          ) : (
+                            <span className="font-semibold text-slate-500">—</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className="text-slate-600">Kết quả:</span>
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-bold ${
+                              isQuestionCorrect
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : multiStudentIds.length === 0
+                                ? 'bg-slate-200 text-slate-600'
+                                : 'bg-rose-100 text-rose-700'
+                            }`}
+                          >
+                            {isQuestionCorrect
+                              ? 'ĐÚNG'
+                              : multiStudentIds.length === 0
+                              ? 'CHƯA TRẢ LỜI'
+                              : 'SAI'}
+                          </span>
+                        </div>
+                      </div>
                     </div>
                   )}
 
@@ -470,9 +550,9 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                               isStmtCorrect ? 'bg-emerald-50/50 border-emerald-200' : 'bg-rose-50/50 border-rose-200'
                             }`}
                           >
-                            <div className="flex items-center gap-2">
+                            <div className="flex items-baseline gap-2">
                               <span className="font-bold text-indigo-700">{stmt.id})</span>
-                              <span><ChemRenderer text={stmt.statement} /></span>
+                              <span><ChemRenderer text={stmt.statement} inline /></span>
                             </div>
                             <div className="flex items-center gap-2 shrink-0">
                               <span className="text-[11px] text-slate-500">

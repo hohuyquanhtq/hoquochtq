@@ -108,25 +108,35 @@ function getPartLabel(q: SubmissionQuestionSnapshot): string {
   return 'Phần III (Trả lời ngắn)';
 }
 
+function cleanInlineOptionText(text?: string): string {
+  return (text || '')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
 function formatMcqSelectionSummary(
   optionIds: string[],
-  options: Array<{ id: string; text: string }> | undefined
+  options: Array<{ id: string; text: string }> | undefined,
+  keyColorClass: string
 ): React.ReactNode {
-  if (optionIds.length === 0) return 'Chưa trả lời';
+  if (optionIds.length === 0) {
+    return <span className="font-semibold text-slate-500">Chưa trả lời</span>;
+  }
   const optMap = new Map((options || []).map((o) => [o.id, o.text]));
   return (
-    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+    <span className="inline-flex flex-wrap items-baseline gap-x-2 gap-y-1">
       {optionIds.map((id, idx) => {
-        const text = optMap.get(id);
+        const cleanText = cleanInlineOptionText(optMap.get(id));
         return (
           <span key={id} className="inline-flex items-baseline gap-1">
-            <strong>{id}</strong>
-            {text ? (
-              <span>
-                (<ChemRenderer text={text} />)
+            <span className={`font-semibold ${keyColorClass}`}>{id}.</span>
+            {cleanText ? (
+              <span className="text-slate-800">
+                <ChemRenderer text={cleanText} inline />
               </span>
             ) : null}
-            {idx < optionIds.length - 1 ? <span>;</span> : null}
+            {idx < optionIds.length - 1 ? <span className="text-slate-400">;</span> : null}
           </span>
         );
       })}
@@ -901,43 +911,45 @@ export const TeacherSubmissionReviewPage: React.FC<TeacherSubmissionReviewPagePr
                         </div>
 
                         {/* Explicit Student Pick vs Correct Key vs Result Box */}
-                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs sm:text-sm">
-                          <div>
-                            <span className="font-semibold text-slate-600">
-                              Đáp án học sinh chọn:{' '}
+                        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-1.5 text-sm">
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-slate-600 shrink-0">
+                              Đáp án học sinh chọn:
                             </span>
-                            <span
-                              className={
-                                q.status === 'correct'
-                                  ? 'font-bold text-emerald-700'
-                                  : q.status === 'unanswered'
-                                  ? 'font-bold text-slate-500'
-                                  : 'font-bold text-rose-700'
-                              }
-                            >
-                              {formatMcqSelectionSummary(selectedIds, q.options)}
-                            </span>
+                            {formatMcqSelectionSummary(
+                              selectedIds,
+                              q.options,
+                              q.status === 'correct'
+                                ? 'text-emerald-700'
+                                : q.status === 'unanswered'
+                                ? 'text-slate-500'
+                                : 'text-rose-700'
+                            )}
                           </div>
-                          <div>
-                            <span className="font-semibold text-slate-600">Đáp án đúng: </span>
-                            <span className="font-bold text-emerald-700">
-                              {correctIds.length > 0
-                                ? formatMcqSelectionSummary(correctIds, q.options)
-                                : '—'}
-                            </span>
+                          <div className="flex flex-wrap items-baseline gap-1.5">
+                            <span className="text-slate-600 shrink-0">Đáp án đúng:</span>
+                            {correctIds.length > 0 ? (
+                              formatMcqSelectionSummary(correctIds, q.options, 'text-emerald-700')
+                            ) : (
+                              <span className="font-semibold text-slate-500">—</span>
+                            )}
                           </div>
-                          <div>
-                            <span className="font-semibold text-slate-600">Kết quả: </span>
+                          <div className="flex items-center gap-1.5 mt-1">
+                            <span className="text-slate-600">Kết quả:</span>
                             <span
-                              className={`font-extrabold ${
+                              className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-bold ${
                                 q.status === 'correct'
-                                  ? 'text-emerald-700'
+                                  ? 'bg-emerald-100 text-emerald-700'
                                   : q.status === 'unanswered'
-                                  ? 'text-slate-600'
-                                  : 'text-rose-700'
+                                  ? 'bg-slate-200 text-slate-600'
+                                  : 'bg-rose-100 text-rose-700'
                               }`}
                             >
-                              {resultLabel}
+                              {q.status === 'correct'
+                                ? 'ĐÚNG'
+                                : q.status === 'unanswered'
+                                ? 'CHƯA TRẢ LỜI'
+                                : 'SAI'}
                             </span>
                           </div>
                         </div>
