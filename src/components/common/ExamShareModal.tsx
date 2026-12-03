@@ -34,6 +34,7 @@ import {
 } from '../../utils/urlHelper';
 import { auth, syncExamToFirestore } from '../../services/firebase';
 import { allocateExamPublicCodeOnServer } from '../../services/examSecurityApi';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface ExamShareModalProps {
   isOpen: boolean;
@@ -69,6 +70,12 @@ export const ExamShareModal: React.FC<ExamShareModalProps> = ({
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const printableRef = useRef<HTMLDivElement>(null);
+
+  useModalBack({
+    isOpen: isOpen && Boolean(exam),
+    modalId: `exam-share-${exam?.id || 'none'}`,
+    onClose,
+  });
 
   // Unified 6-character room/access code synchronized with short link slug
   const resolvedPublicCode =

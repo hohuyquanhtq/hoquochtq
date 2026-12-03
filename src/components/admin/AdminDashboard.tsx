@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { StorageService } from '../../services/storage';
 import { APP_CONFIG } from '../../constants/brand';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 import {
   DANANG_HIGH_SCHOOLS,
   DEFAULT_TEACHER_DEPARTMENTS,
@@ -144,6 +145,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [previewModerationExam, setPreviewModerationExam] = useState<Exam | null>(null);
   const [reviewNoteInput, setReviewNoteInput] = useState('');
   const [moderatingExamId, setModeratingExamId] = useState<string | null>(null);
+
+  useModalBack({
+    isOpen: Boolean(previewModerationExam),
+    modalId: `admin-moderation-preview-${previewModerationExam?.id || 'none'}`,
+    onClose: () => setPreviewModerationExam(null),
+  });
+
+  useModalBack({
+    isOpen: Boolean(editingUser),
+    modalId: `admin-edit-user-${editingUser?.uid || editingUser?.id || 'none'}`,
+    onClose: () => setEditingUser(null),
+  });
 
   // Cloud + Local Legacy Audit state
   const [cloudAudit, setCloudAudit] = useState<{

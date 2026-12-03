@@ -16,6 +16,7 @@ import {
 import { AiLearningPathRecord, HubAccountSyncStatus, HubTestResult } from '../../types';
 import { generateStudentAiLearningPath } from '../../services/geminiService';
 import { saveAiLearningPathToHubProfile } from '../../services/hubService';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 export interface AiLearningPathTarget {
   studentName: string;
@@ -60,6 +61,12 @@ export const AiLearningPathModal: React.FC<AiLearningPathModalProps> = ({
       setErrorMsg(null);
     }
   }, [isOpen, target]);
+
+  useModalBack({
+    isOpen: isOpen && Boolean(target),
+    modalId: 'ai-learning-path',
+    onClose,
+  });
 
   if (!isOpen || !target) return null;
 

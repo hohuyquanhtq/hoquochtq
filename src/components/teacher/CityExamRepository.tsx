@@ -43,6 +43,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface CityExamRepositoryProps {
   currentUser: User;
@@ -138,6 +139,18 @@ export const CityExamRepository: React.FC<CityExamRepositoryProps> = ({
   const [rejectReason, setRejectReason] = useState<string>('');
   const [expandedExplanationIds, setExpandedExplanationIds] = useState<Set<string>>(new Set());
   const selectAllQuestionsRef = useRef<HTMLInputElement | null>(null);
+
+  useModalBack({
+    isOpen: Boolean(previewExam),
+    modalId: `city-exam-preview-${previewExam?.id || 'none'}`,
+    onClose: () => setPreviewExam(null),
+  });
+
+  useModalBack({
+    isOpen: Boolean(rejectTargetExam),
+    modalId: `city-exam-reject-${rejectTargetExam?.id || 'none'}`,
+    onClose: () => setRejectTargetExam(null),
+  });
 
   const showToast = (msg: string, action: 'exams' | 'questions' | null = null) => {
     setToastMsg(msg);

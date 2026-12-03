@@ -26,6 +26,7 @@ import {
 } from '../../utils/gradingEngine';
 import { getUnifiedExamCode } from '../../utils/urlHelper';
 import { useQuickEditExamAnswers } from '../../hooks/useQuickEditExamAnswers';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 export interface QuickEditAnswerModalProps {
   isOpen: boolean;
@@ -174,6 +175,21 @@ export const QuickEditAnswerModal: React.FC<QuickEditAnswerModalProps> = ({
 
   const changedCount = modifiedQuestionIds.size;
   const hasChanges = changedCount > 0;
+
+  // Browser Back / mobile swipe-Back closes modal (or shows discard prompt if answers were edited)
+  useModalBack({
+    isOpen: isOpen && Boolean(exam),
+    modalId: `quick-edit-answers-${exam?.id || 'none'}`,
+    onClose: () => {
+      if (!isSaving) onClose();
+    },
+    hasUnsavedChanges: hasChanges || isSaving,
+    onBackBlocked: () => {
+      if (!isSaving && hasChanges) {
+        setShowDiscardPrompt(true);
+      }
+    },
+  });
 
   const partCounts = useMemo(() => {
     let part1 = 0;

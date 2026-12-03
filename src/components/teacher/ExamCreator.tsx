@@ -53,6 +53,7 @@ import {
   allocateExamPublicCodeOnServer,
   configureExamSecurityOnServer,
 } from '../../services/examSecurityApi';
+import { useNavigationGuard } from '../../hooks/useNavigationHistory';
 
 interface ExamCreatorProps {
   initialTitle?: string;
@@ -131,6 +132,22 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
   const [answerReviewMinScore, setAnswerReviewMinScore] = useState<string>('8.0');
   const [answerReviewEnabledAtLocal, setAnswerReviewEnabledAtLocal] = useState('');
   const [isSavingExam, setIsSavingExam] = useState(false);
+
+  // Protect unsaved exam draft from accidental Back button / tab switch
+  const hasUnsavedDraft = useMemo(() => {
+    if (isSavingExam) return false;
+    const titleChanged = title.trim() !== (initialTitle || 'Đề kiểm tra mới').trim();
+    const descChanged = description.trim().length > 0;
+    const questionsChanged =
+      questions.length !== initialQuestions.length ||
+      questions.some((q, idx) => q.id !== initialQuestions[idx]?.id);
+    return titleChanged || descChanged || questionsChanged || questions.length > 0;
+  }, [isSavingExam, title, initialTitle, description, questions, initialQuestions]);
+
+  useNavigationGuard(
+    hasUnsavedDraft,
+    'Bạn có thay đổi chưa lưu trong đề thi đang soạn, bạn có chắc chắn muốn quay lại không?'
+  );
 
   // Question counts
   const p1Count = questions.filter(

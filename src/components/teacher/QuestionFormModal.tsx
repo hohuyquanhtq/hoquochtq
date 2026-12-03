@@ -22,6 +22,7 @@ import {
   CurriculumCascadeSelector,
   CurriculumSelectionValue,
 } from './CurriculumCascadeSelector';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 export interface QuestionFormModalProps {
   isOpen: boolean;
@@ -96,6 +97,20 @@ export const QuestionFormModal: React.FC<QuestionFormModalProps> = ({
   const [source, setSource] = useState<string>('');
   const [showPreview, setShowPreview] = useState<boolean>(true);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const hasUnsavedContent =
+    isOpen &&
+    ((mode === 'add' && content.trim().length > 0) ||
+      (mode === 'edit' && content.trim() !== (initialQuestion?.content || '').trim()));
+
+  useModalBack({
+    isOpen,
+    modalId: `question-form-${mode}-${initialQuestion?.id || 'new'}`,
+    onClose,
+    hasUnsavedChanges: hasUnsavedContent,
+    unsavedMessage:
+      'Bạn có thay đổi câu hỏi chưa lưu, bạn có chắc chắn muốn quay lại không?',
+  });
 
   // Inline new subject creation
   const [isAddingSubject, setIsAddingSubject] = useState<boolean>(false);

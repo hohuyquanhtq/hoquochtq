@@ -24,9 +24,15 @@ import { StorageService } from './services/storage';
 import { Header, WorkspaceFooter, type HeaderNotificationItem } from './components/common/Header';
 import { WorkspaceSidebar } from './components/common/WorkspaceSidebar';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { NavigationConfirmDialog } from './components/common/NavigationConfirmDialog';
 import { SystemDesignModal } from './components/docs/SystemDesignModal';
 import { UserGuideView } from './components/docs/UserGuideView';
 import { APP_CONFIG } from './constants/brand';
+import {
+  useModalBack,
+  useNavigationGuard,
+  useTabWithHistory,
+} from './hooks/useNavigationHistory';
 import {
   DEFAULT_SUBJECT_ID,
   DEFAULT_SUBJECT_NAME,
@@ -120,6 +126,40 @@ import {
   isTeacherOrAdminRole,
 } from './constants/superAdmin';
 
+const TEACHER_ALLOWED_TABS = new Set<string>([
+  'dashboard',
+  'upload_exam',
+  'shuffle_exam',
+  'question_bank',
+  'city_exam_bank',
+  'folder_manager',
+  'create_exam',
+  'exam_manager',
+  'online_exams',
+  'class_manager',
+  'exam_results',
+  'teacher_submission_review',
+  'user_guide',
+  'system_settings',
+]);
+
+const SUPER_ADMIN_ONLY_TABS = new Set<string>([
+  'admin_dashboard',
+  'admin_users',
+  'admin_curriculum',
+  'city_admin_panel',
+]);
+
+const STUDENT_ALLOWED_TABS = new Set<string>(['student_home']);
+
+function isTabAllowedForRole(tab: string, role: UserRole): boolean {
+  if (role === 'student') return STUDENT_ALLOWED_TABS.has(tab);
+  if (isSuperAdminRole(role)) {
+    return TEACHER_ALLOWED_TABS.has(tab) || SUPER_ADMIN_ONLY_TABS.has(tab);
+  }
+  return TEACHER_ALLOWED_TABS.has(tab);
+}
+
 function getDefaultTabForRole(role: UserRole): string {
   if (role === 'student') return 'student_home';
   if (isSuperAdminRole(role)) return 'admin_dashboard';
@@ -147,16 +187,31 @@ export default function App() {
     }
   });
 
+  // Track whether the initial URL explicitly specified ?tab=... (so reloads preserve that tab)
+  const initialExplicitTabRef = useRef<string | null>(
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('tab')?.trim() || null
+      : null
+  );
+
   // Guest direct-link exam access (/583921, /c/:code, or ?examCode=...)
   const [guestExamMode, setGuestExamMode] = useState<boolean>(() => Boolean(initialDirectEntry));
-  const [activeTab, setActiveTab] = useState<string>(() =>
-    initialDirectEntry ? 'exam_landing' : 'dashboard'
-  );
+  const { activeTab, setActiveTab, navigateBackOrTab } = useTabWithHistory({
+    defaultTab: initialDirectEntry ? 'exam_landing' : 'dashboard',
+    preserveUrlTabs: ['exam_landing', 'take_exam'],
+  });
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [isSystemDocsOpen, setIsSystemDocsOpen] = useState(false);
   const [autoOpenShareExamId, setAutoOpenShareExamId] = useState<string | null>(null);
   const backfillingUidRef = useRef<string | null>(null);
+
+  // Close mobile sidebar drawer on browser/phone Back gesture
+  useModalBack({
+    isOpen: isMobileSidebarOpen,
+    modalId: 'mobile-sidebar-drawer',
+    onClose: () => setIsMobileSidebarOpen(false),
+  });
 
   // Scoped Workspace State (Strict UID isolation)
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -222,6 +277,12 @@ export default function App() {
   const [directJoinMessage, setDirectJoinMessage] = useState<string | undefined>(undefined);
 
   const activeUid = userProfile?.uid || userProfile?.id || '';
+
+  // Protect ongoing exam session from accidental Back button / swipe exit
+  useNavigationGuard(
+    activeTab === 'take_exam' && Boolean(activeExamForTaking),
+    'Bạn đang trong phiên làm bài thi. Nếu quay lại ngay bây giờ, bài làm chưa nộp sẽ bị hủy. Bạn có chắc chắn muốn quay lại không?'
+  );
 
   const resetWorkspaceMemoryState = useCallback(() => {
     setQuestions([]);
@@ -354,16 +415,36 @@ export default function App() {
     if (authState === 'authenticated' && userProfile) {
       void hydrateAuthenticatedWorkspace(userProfile);
       if (pendingExamEntryAfterAuth) return;
-      setActiveTab((prev) => {
-        if (guestExamMode || prev === 'exam_landing' || prev === 'take_exam' || prev === 'review_submission') {
-          return prev;
-        }
-        return getDefaultTabForRole(userProfile.role);
-      });
+      setActiveTab(
+        (prev) => {
+          if (
+            guestExamMode ||
+            prev === 'exam_landing' ||
+            prev === 'take_exam' ||
+            prev === 'review_submission'
+          ) {
+            return prev;
+          }
+          const defaultForRole = getDefaultTabForRole(userProfile.role);
+          // Preserve a valid tab restored from URL ?tab=... (or already navigated to)
+          if (
+            isTabAllowedForRole(prev, userProfile.role) &&
+            !(
+              isSuperAdminRole(userProfile.role) &&
+              prev === 'dashboard' &&
+              initialExplicitTabRef.current !== 'dashboard'
+            )
+          ) {
+            return prev;
+          }
+          return defaultForRole;
+        },
+        { replace: true, skipGuard: true }
+      );
     } else if (authState === 'unauthenticated' || authState === 'locked' || authState === 'rejected' || authState === 'pending_approval') {
       resetWorkspaceMemoryState();
     }
-  }, [authState, userProfile, hydrateAuthenticatedWorkspace, resetWorkspaceMemoryState, guestExamMode, pendingExamEntryAfterAuth]);
+  }, [authState, userProfile, hydrateAuthenticatedWorkspace, resetWorkspaceMemoryState, guestExamMode, pendingExamEntryAfterAuth, setActiveTab]);
 
   useEffect(() => {
     if (
@@ -445,7 +526,7 @@ export default function App() {
       setDirectJoinOwnerId(undefined);
       setDirectJoinStatus('loading');
       setDirectJoinMessage(undefined);
-      setActiveTab('exam_landing');
+      setActiveTab('exam_landing', { preserveUrl: true, skipGuard: true });
 
       try {
         const res = await StorageService.checkExamStatusAsync(clean, kind);
@@ -493,12 +574,14 @@ export default function App() {
         setDirectJoinCode('');
         setDirectJoinEntryKind('examCode');
         setGuestExamMode(false);
-        setActiveTab((prev) =>
-          prev === 'exam_landing'
-            ? userProfile
-              ? getDefaultTabForRole(userProfile.role)
-              : 'dashboard'
-            : prev
+        setActiveTab(
+          (prev) =>
+            prev === 'exam_landing'
+              ? userProfile
+                ? getDefaultTabForRole(userProfile.role)
+                : 'dashboard'
+              : prev,
+          { replace: true, skipGuard: true }
         );
       }
     };
@@ -621,7 +704,7 @@ export default function App() {
     setCreatorInitialFolderId(resolvedFolderId);
     setCreatorInitialQuestions([]);
     setAutoOpenShareExamId(scopedExam.id);
-    setActiveTab('exam_manager');
+    setActiveTab('exam_manager', { skipGuard: true });
   };
 
   const handleExamUpdated = (updatedExam: Exam) => {
@@ -1180,7 +1263,7 @@ export default function App() {
         // Ignore history restriction
       }
     }
-    setActiveTab('take_exam');
+    setActiveTab('take_exam', { preserveUrl: true, skipGuard: true });
   };
 
   const handleFinishExam = async (rawSubmission: StudentSubmission) => {
@@ -1347,7 +1430,7 @@ export default function App() {
     setReviewAnswerCheck(nextReviewCheck);
     setReviewExamOverride(examForReview);
     setReviewSubmission(finalSubmission);
-    setActiveTab('review_submission');
+    setActiveTab('review_submission', { skipGuard: true, replace: true });
   };
 
   const handleRetryCloudSubmission = async () => {
@@ -1645,7 +1728,8 @@ export default function App() {
                 setActiveTab(
                   isTeacherOrAdminRole(userProfile.role)
                     ? 'exam_manager'
-                    : 'student_home'
+                    : 'student_home',
+                  { skipGuard: true }
                 );
               } else {
                 handleExitGuestModeToAuth();
@@ -2032,7 +2116,7 @@ export default function App() {
                     }
                     setActiveTab('teacher_submission_review');
                   }}
-                  onBack={() => setActiveTab('exam_manager')}
+                  onBack={() => navigateBackOrTab('exam_manager')}
                   onShareExam={(ex) => {
                     setAutoOpenShareExamId(ex.id);
                     setActiveTab('exam_manager');
@@ -2053,7 +2137,7 @@ export default function App() {
                     </h2>
                     <button
                       type="button"
-                      onClick={() => setActiveTab('exam_results')}
+                      onClick={() => navigateBackOrTab('exam_results')}
                       className="px-4 py-2.5 min-h-[44px] rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-sm font-semibold"
                     >
                       Quay lại danh sách kết quả
@@ -2076,8 +2160,7 @@ export default function App() {
                   currentUserId={activeUid}
                   isAdmin={isSuperAdminUser(userProfile)}
                   onBackToStudentList={() => {
-                    setReviewingSubmissionForTeacher(null);
-                    setActiveTab('exam_results');
+                    navigateBackOrTab('exam_results');
                   }}
                 />
               );
@@ -2277,6 +2360,7 @@ export default function App() {
         <WorkspaceFooter />
 
         <SystemDesignModal isOpen={isSystemDocsOpen} onClose={() => setIsSystemDocsOpen(false)} />
+        <NavigationConfirmDialog />
       </div>
     );
   }
@@ -2318,6 +2402,7 @@ export default function App() {
 
       {/* System Technical Architecture & Design Modal */}
       <SystemDesignModal isOpen={isSystemDocsOpen} onClose={() => setIsSystemDocsOpen(false)} />
+      <NavigationConfirmDialog />
     </div>
   );
 }

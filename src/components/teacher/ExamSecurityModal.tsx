@@ -20,6 +20,7 @@ import {
 } from '../../services/examSecurityApi';
 import { StorageService } from '../../services/storage';
 import { getUnifiedExamCode, normalizeExamCode } from '../../utils/urlHelper';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface ExamSecurityModalProps {
   isOpen: boolean;
@@ -82,6 +83,17 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
     setErrorMsg(null);
     setSuccessMsg(null);
   }, [isOpen, exam]);
+
+  useModalBack({
+    isOpen: isOpen && Boolean(exam),
+    modalId: `exam-security-${exam?.id || 'none'}`,
+    onClose: () => {
+      if (!isSaving) onClose();
+    },
+    hasUnsavedChanges: Boolean(password || confirmPassword) || isSaving,
+    unsavedMessage:
+      'Bạn đang nhập dở cấu hình mật khẩu đề thi, bạn có chắc chắn muốn đóng không?',
+  });
 
   if (!isOpen || !exam) return null;
 

@@ -27,6 +27,7 @@ import {
   type ParsedCurriculumSpreadsheet,
 } from '../../services/curriculumService';
 import { planCurriculumImport } from '../../utils/curriculumImportEngine';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface CurriculumImportModalProps {
   isOpen: boolean;
@@ -60,6 +61,16 @@ export const CurriculumImportModal: React.FC<CurriculumImportModalProps> = ({
 
   const [step, setStep] = useState<WizardStep>('upload');
   const [mode, setMode] = useState<CurriculumImportMode>('append');
+
+  useModalBack({
+    isOpen,
+    modalId: 'curriculum-import',
+    onClose: () => {
+      if (step !== 'importing') onClose();
+    },
+    hasUnsavedChanges: step === 'importing',
+    unsavedMessage: 'Đang nhập dữ liệu chương trình học, vui lòng chờ hoàn tất trước khi đóng.',
+  });
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isParsing, setIsParsing] = useState<boolean>(false);
   const [parseError, setParseError] = useState<string | null>(null);

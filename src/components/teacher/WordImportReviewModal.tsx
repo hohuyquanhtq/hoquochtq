@@ -42,6 +42,7 @@ import {
 } from '../../constants/subjects';
 import { ChemRenderer } from '../../utils/chemRenderer';
 import { reclassifyQuestionType } from '../../utils/docxParser';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 import {
   analyzeWordImportDuplicates,
   DuplicateCheckStatus,
@@ -667,6 +668,12 @@ export const WordImportReviewModal: React.FC<WordImportReviewModalProps> = ({
   onConfirmSave,
   onClose,
 }) => {
+  useModalBack({
+    isOpen,
+    modalId: 'word-import-review',
+    onClose,
+  });
+
   const defaultSource = useMemo(
     () => fileName.replace(/\.docx$/i, '').trim() || parsedResult.title || 'Import Word',
     [fileName, parsedResult.title]

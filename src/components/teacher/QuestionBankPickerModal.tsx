@@ -40,6 +40,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 export type ExamPickerTab = 'matrix' | 'flexible';
 
@@ -196,6 +197,12 @@ export const QuestionBankPickerModal: React.FC<QuestionBankPickerModalProps> = (
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<ExamPickerTab>(initialTab);
+
+  useModalBack({
+    isOpen,
+    modalId: 'question-bank-picker',
+    onClose,
+  });
 
   // Shared subject / grade scope
   const [subjectFilter, setSubjectFilter] = useState<string>(defaultSubjectId || 'all');

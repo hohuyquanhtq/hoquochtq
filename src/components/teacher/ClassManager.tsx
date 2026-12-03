@@ -48,6 +48,7 @@ import {
   ParsedRosterRow,
   RosterExcelParseResult,
 } from '../../services/classRosterExcelService';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface ClassManagerProps {
   currentUser: User;
@@ -131,6 +132,32 @@ export const ClassManager: React.FC<ClassManagerProps> = ({
   // In-app ConfirmDialog state (replaces window.confirm)
   const [pendingDeleteClass, setPendingDeleteClass] = useState<Classroom | null>(null);
   const [pendingDeleteEnrollment, setPendingDeleteEnrollment] = useState<ClassEnrollment | null>(null);
+
+  useModalBack({
+    isOpen: isCreating,
+    modalId: 'class-manager-create-class',
+    onClose: () => {
+      if (!isSaving) setIsCreating(false);
+    },
+    hasUnsavedChanges: Boolean(newClassName.trim() || newDescription.trim()),
+  });
+
+  useModalBack({
+    isOpen: isAddingStudent,
+    modalId: 'class-manager-add-student',
+    onClose: () => {
+      if (!isSaving) setIsAddingStudent(false);
+    },
+    hasUnsavedChanges: Boolean(studentName.trim() || studentEmail.trim()),
+  });
+
+  useModalBack({
+    isOpen: Boolean(excelPreview),
+    modalId: 'class-manager-excel-preview',
+    onClose: () => {
+      if (!isImportingExcel) setExcelPreview(null);
+    },
+  });
 
   const hubInfo = useMemo(() => getHubFirebaseInfo(), []);
   const selectedClass = classes.find((c) => c.id === selectedClassId) || classes[0] || null;

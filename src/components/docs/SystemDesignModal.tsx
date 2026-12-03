@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Layers, Database, GitBranch, Cpu, Shield, CheckCircle2, FileText, FlaskConical, ExternalLink } from 'lucide-react';
 import { APP_CONFIG } from '../../constants/brand';
+import { useModalBack } from '../../hooks/useNavigationHistory';
 
 interface SystemDesignModalProps {
   isOpen: boolean;
@@ -9,6 +10,12 @@ interface SystemDesignModalProps {
 
 export const SystemDesignModal: React.FC<SystemDesignModalProps> = ({ isOpen, onClose }) => {
   const [activeTab, setActiveTab] = useState<'architecture' | 'database' | 'functional' | 'chemistry' | 'roadmap'>('architecture');
+
+  useModalBack({
+    isOpen,
+    modalId: 'system-design-docs',
+    onClose,
+  });
 
   if (!isOpen) return null;
 
