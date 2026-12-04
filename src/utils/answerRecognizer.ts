@@ -6,7 +6,12 @@ import {
   Part3TableDiagnostics,
 } from './answerExtractionEngine/algorithmicExtractor';
 import type { RawDocumentTable } from './answerExtractionEngine/types';
-import { detectSectionHeader, isExamHeaderOrInstructionLine } from './sectionDetector';
+import {
+  detectSectionHeader,
+  isExamHeaderOrInstructionLine,
+  isExamMetadataLine,
+  isLessonOrExamTitleLine,
+} from './sectionDetector';
 
 export interface SectionAnswersMatrix {
   part1: Map<
@@ -547,7 +552,11 @@ function parseDetailedSolutionsSection(lines: string[], matrix: SectionAnswersMa
       continue;
     }
 
-    if (isExamHeaderOrInstructionLine(line)) {
+    if (
+      isExamHeaderOrInstructionLine(line) ||
+      isExamMetadataLine(line) ||
+      isLessonOrExamTitleLine(line)
+    ) {
       continue;
     }
 

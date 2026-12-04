@@ -200,6 +200,281 @@ export function isSectionSubtitleLine(rawLine: string): boolean {
 }
 
 /**
+ * Detects general exam header / document metadata lines (subject, curriculum, duration,
+ * school/department, exam code, student info, structure summary) that must NEVER be treated
+ * as question starts or absorbed into question bodies.
+ */
+export function isExamMetadataLine(rawLine: string): boolean {
+  const cleaned = cleanSectionHeaderLine(rawLine);
+  if (!cleaned || cleaned.length > 260) return false;
+  if (/^[\-–—=_|.*•\s]+$/.test(cleaned)) return true;
+
+  const norm = removeDiacritics(cleaned);
+  if (!norm) return false;
+
+  // Never misclassify an actual numbered question starting with "Câu N"
+  if (/^cau\s*\d+\b/i.test(norm)) return false;
+
+  // Explicit metadata field labels: "Môn: Hóa học 12 — Chương trình GDPT 2018", "Thời gian làm bài: 45 phút", ...
+  if (
+    /^(?:mon(?:\s+thi|\s+hoc)?|bo\s+mon|chuong\s+trinh|sach\s+giao\s+khoa|bo\s+sach|thoi\s+gian(?:\s+lam\s+bai)?|nam\s+hoc|hoc\s+ki|hoc\s+ky|ky\s+thi|ki\s+thi|ngay\s+thi|ngay\s+kiem\s+tra|ma\s+de(?:\s+thi)?|so\s+bao\s+danh|sbd|ho\s+(?:va\s+)?ten(?:\s+thi\s+sinh|\s+hoc\s+sinh)?|lop|truong|so\s+gd|phong\s+gd|to\s+chuyen\s+mon|to\s+hoa|giao\s+vien|nguoi\s+ra\s+de|cau\s+truc(?:\s+de)?|thang\s+diem|tong\s+(?:so\s+cau|diem))\s*[:\-–—]/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  // Standalone curriculum / institutional / exam-banner lines (without colon)
+  if (
+    /^(?:so\s+giao\s+duc|phong\s+giao\s+duc|bo\s+giao\s+duc|truong\s+(?:thpt|thcs|th\s+&\s+thcs)|ubnd\s+|to\s+hoa\s+hoc|nam\s+hoc\s+\d{4}|chuong\s+trinh\s+gdpt\s*2018|gdpt\s*2018|ket\s+noi\s+tri\s+thuc|chan\s+troi\s+sang\s+tao|canh\s+dieu|de\s+(?:thi|kiem\s+tra|khao\s+sat|on\s+tap|cuong|luyen\s+tap|minh\s+hoa|tham\s+khao)\b|phieu\s+(?:hoc\s+tap|bai\s+tap|on\s+tap)\b|chuyen\s+de\s*\d*\b|chuong\s*(?:\d+|[ivx]+)\b|bai\s+(?:kiem\s+tra|tap\s+on\s+tap|on\s+tap|thi)\b)/i.test(
+      norm
+    )
+  ) {
+    return true;
+  }
+
+  // Line mentioning curriculum GDPT 2018 or "Hóa học 10/11/12" as short header banner (not a prose question)
+  if (
+    cleaned.length <= 140 &&
+    !/[?]/.test(cleaned) &&
+    (/\bchuong\s+trinh\s+gdpt\s*2018\b/i.test(norm) ||
+      /^(?:mon\s+)?hoa\s+hoc\s*(?:10|11|12)\b/i.test(norm) ||
+      /^thoi\s+gian\s+lam\s+bai\b/i.test(norm) ||
+      /^de\s+gom\s+co\s+\d+\s+trang\b/i.test(norm) ||
+      /^khong\s+ke\s+thoi\s+gian\s+(?:phat|giao)\s+de\b/i.test(norm))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Checks whether a line is mostly uppercase letters (ignoring digits, symbols, and whitespace),
+ * a strong indicator of a lesson/exam banner title such as "BÀI 17. ÔN TẬP CHƯƠNG 5: PIN ĐIỆN VÀ ĐIỆN PHÂN".
+ */
+function isMostlyUppercaseHeading(text: string): boolean {
+  const letters = text.match(/\p{L}/gu);
+  if (!letters || letters.length < 6) return false;
+  const upperCount = letters.filter((ch) => ch === ch.toUpperCase() && ch !== ch.toLowerCase()).length;
+  return upperCount / letters.length >= 0.82;
+}
+
+/**
+ * Detects lesson / chapter / document title lines starting with "BÀI <N>" or "Bài <N>"
+ * (e.g. "BÀI 17. ÔN TẬP CHƯƠNG 5: PIN ĐIỆN VÀ ĐIỆN PHÂN") so they are extracted as the
+ * exam title instead of being misparsed as a question (e.g. Câu 1 Phần III).
+ */
+export function isLessonOrExamTitleLine(
+  rawLine: string,
+  context?: { isBeforeFirstSection?: boolean; nextLine?: string }
+): boolean {
+  const cleaned = cleanSectionHeaderLine(rawLine);
+  if (!cleaned || cleaned.length > 220) return false;
+
+  const norm = removeDiacritics(cleaned);
+  // Strictly targets "Bài <N>" / "BÀI <N>" (never blocks genuine "Câu <N>")
+  const baiMatch = norm.match(/^bai\s*(\d+)\s*(?:[.:–—\-]\s*|\s+)(.+)$/i);
+  if (!baiMatch) return false;
+
+  const restNorm = (baiMatch[2] || '').trim();
+  if (!restNorm) return false;
+
+  // Real problem prompts usually contain a question mark or explicit question verb phrasing
+  const hasQuestionMark = /[?]/.test(cleaned);
+  const looksLikeProblemPrompt =
+    hasQuestionMark ||
+    /\b(?:tinh\s+(?:gia\s+tri|khoi\s+luong|the\s+tich|nong\s+do|suc\s+dien\s+dong|ph|hieu\s+suat|so\s+mol)|hay\s+(?:tinh|xac\s+dinh|viet|cho\s+biet)|cho\s+\d|hoa\s+tan\s+\d|dot\s+chay\s+\d|dun\s+nong\s+\d|dien\s+phan\s+\d|biet\s+rang)\b/i.test(
+      restNorm
+    );
+
+  if (looksLikeProblemPrompt && !context?.isBeforeFirstSection) {
+    return false;
+  }
+
+  // 1. Explicit lesson / curriculum heading keywords: "ÔN TẬP CHƯƠNG 5", "CHUYÊN ĐỀ", "KIỂM TRA", "GDPT 2018", ...
+  if (
+    /\b(?:on\s+tap|chuong\s*(?:\d+|[ivx]+)|chuyen\s+de|tong\s+ket|tong\s+hop|kiem\s+tra|luyen\s+tap|de\s+cuong|chu\s+de|khai\s+quat|hoc\s+ki|hoc\s+ky|giua\s+ki|cuoi\s+ki|gdpt|sgk|sach\s+giao\s+khoa)\b/i.test(
+      restNorm
+    )
+  ) {
+    return true;
+  }
+
+  // 2. ALL-CAPS Vietnamese title line without question punctuation (e.g. "BÀI 17. PIN ĐIỆN VÀ ĐIỆN PHÂN")
+  if (!hasQuestionMark && cleaned.length <= 150 && isMostlyUppercaseHeading(cleaned)) {
+    return true;
+  }
+
+  // 3. Appears in the top header zone (before any PHẦN I/II/III) and is followed by metadata, a PHẦN header, or Câu 1
+  if (context?.isBeforeFirstSection && !looksLikeProblemPrompt) {
+    const nextLine = context.nextLine || '';
+    if (nextLine) {
+      const nextClean = cleanSectionHeaderLine(nextLine);
+      const nextNorm = removeDiacritics(nextClean);
+      if (
+        isExamMetadataLine(nextLine) ||
+        detectSectionHeaderDetailed(nextLine) !== null ||
+        isExamHeaderOrInstructionLine(nextLine) ||
+        /^cau\s*1\b/i.test(nextNorm)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export interface ExamHeaderExtractionResult {
+  title: string;
+  subject?: string;
+  curriculum?: string;
+  duration?: string;
+  headerLines: string[];
+  bodyStartIndex: number;
+  hasExplicitSectionHeaders: boolean;
+  firstSectionIndex: number;
+}
+
+/**
+ * Separates the exam header/metadata preamble (lesson title, subject, curriculum, duration,
+ * school/exam info) from the actual question body before question parsing begins.
+ */
+export function extractExamHeaderMetadata(lines: string[]): ExamHeaderExtractionResult {
+  let firstSectionIndex = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const sec = detectSectionHeaderDetailed(lines[i]);
+    if (sec && sec.type !== 'ambiguous') {
+      firstSectionIndex = i;
+      break;
+    }
+  }
+
+  const headerLines: string[] = [];
+  let bodyStartIndex = 0;
+  const maxHeaderScan = firstSectionIndex !== -1 ? firstSectionIndex : Math.min(lines.length, 16);
+
+  for (let i = 0; i < maxHeaderScan; i++) {
+    const line = lines[i];
+    const nextLine = lines[i + 1];
+    const cleaned = cleanSectionHeaderLine(line);
+    const norm = removeDiacritics(cleaned);
+
+    // Stop immediately if a genuine numbered "Câu <N>" question appears before any PHẦN header
+    // (covers exams that omit the "PHẦN I" banner and start straight with "Câu 1.")
+    const startsWithCauQuestion =
+      /^cau\s*\d+\b/i.test(norm) &&
+      !isExamHeaderOrInstructionLine(line) &&
+      !/^cau\s*\d+\s*[.:)]?\s*(?:den|toi|[-–—~]|->)\s*(?:cau\s*)?\d+/i.test(norm);
+
+    if (startsWithCauQuestion) {
+      break;
+    }
+
+    const isHeaderLine =
+      isLessonOrExamTitleLine(line, { isBeforeFirstSection: true, nextLine }) ||
+      isExamMetadataLine(line) ||
+      isExamHeaderOrInstructionLine(line) ||
+      isSectionSubtitleLine(line);
+
+    if (isHeaderLine) {
+      headerLines.push(cleaned);
+      bodyStartIndex = i + 1;
+      continue;
+    }
+
+    // If an explicit PHẦN I/II/III header exists further down, any short non-question preamble
+    // lines (e.g. subtitle, author name, chapter name) before it belong to the header block.
+    if (firstSectionIndex !== -1 && !/^bai\s*\d+\b/i.test(norm)) {
+      headerLines.push(cleaned);
+      bodyStartIndex = i + 1;
+      continue;
+    }
+
+    break;
+  }
+
+  // Extract metadata fields from collected header lines
+  let title = '';
+  let subject: string | undefined;
+  let curriculum: string | undefined;
+  let duration: string | undefined;
+
+  for (const hl of headerLines) {
+    const norm = removeDiacritics(hl);
+
+    if (!subject) {
+      const mSub = hl.match(/^(?:Môn(?:\s+thi|\s+học)?|Bộ\s+môn)\s*[:\-–—]\s*(.+)$/i);
+      if (mSub) {
+        const parts = mSub[1].split(/[—–\-|•]+/).map((p) => p.trim()).filter(Boolean);
+        subject = parts[0] || mSub[1].trim();
+        if (!curriculum && parts.length > 1 && /gdpt|chương\s+trình|sách|kết\s+nối|chân\s+trời|cánh\s+diều/i.test(parts.slice(1).join(' '))) {
+          curriculum = parts.slice(1).join(' — ');
+        }
+      }
+    }
+
+    if (!curriculum && /chương\s+trình\s+gdpt|gdpt\s*2018/i.test(hl)) {
+      const mCur = hl.match(/(Chương\s+trình[^|•\n]*|GDPT\s*2018[^|•\n]*)/i);
+      if (mCur) curriculum = mCur[1].trim();
+    }
+
+    if (!duration && /thoi\s+gian/i.test(norm)) {
+      const mDur = hl.match(/(\d+\s*phút)/i);
+      if (mDur) duration = mDur[1];
+    }
+
+    // Prioritize explicit lesson/exam title over "Môn: Hóa học ..."
+    if (!title) {
+      if (
+        /^(?:bai\s*\d+|de\s+(?:thi|kiem\s+tra|khao\s+sat|on\s+tap|minh\s+hoa|luyen\s+tap)|chuyen\s+de|phieu\s+(?:bai\s+tap|hoc\s+tap|on\s+tap)|bai\s+(?:kiem\s+tra|on\s+tap))/i.test(
+          norm
+        )
+      ) {
+        title = hl.replace(/^[#*_\s\-–—:|]+|[#*_\s\-–—:|]+$/g, '');
+      }
+    }
+  }
+
+  if (!title) {
+    for (const hl of headerLines) {
+      const norm = removeDiacritics(hl);
+      if (
+        !/^(?:mon|thoi\s+gian|so\s+gd|phong\s+gd|truong|nam\s+hoc|ho\s+(?:va\s+)?ten|lop|ma\s+de|sbd|chuong\s+trinh)/i.test(
+          norm
+        ) &&
+        hl.length >= 6
+      ) {
+        title = hl.replace(/^[#*_\s\-–—:|]+|[#*_\s\-–—:|]+$/g, '');
+        break;
+      }
+    }
+  }
+
+  if (!title) {
+    for (let i = 0; i < Math.min(8, lines.length); i++) {
+      const line = lines[i];
+      if (/ĐỀ (THI|KIỂM TRA|KHẢO SÁT|ÔN TẬP)/i.test(line) || /HÓA HỌC/i.test(line)) {
+        title = line.replace(/^[#*_\s\-–—:|]+|[#*_\s\-–—:|]+$/g, '');
+        break;
+      }
+    }
+  }
+
+  return {
+    title: title || 'Đề kiểm tra Hóa học',
+    subject,
+    curriculum,
+    duration,
+    headerLines,
+    bodyStartIndex,
+    hasExplicitSectionHeaders: firstSectionIndex !== -1,
+    firstSectionIndex,
+  };
+}
+
+/**
  * Detailed section header detector supporting:
  * - Bare Roman titles: PHẦN I, Phần II, PHẦN III, Phần 1/2/3
  * - Punctuated/unpunctuated titles: PHẦN I:, Phần I., phần ii đúng sai

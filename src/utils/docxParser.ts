@@ -21,7 +21,11 @@ import { extractTextFromPdfDetailed, PdfExtractionResult } from './pdfExtractor'
 import {
   detectSectionHeader,
   detectSectionHeaderDetailed,
+  extractExamHeaderMetadata,
+  ExamHeaderExtractionResult,
   isExamHeaderOrInstructionLine,
+  isExamMetadataLine,
+  isLessonOrExamTitleLine,
   isSectionSubtitleLine,
   removeDiacritics,
   SectionDetectionCandidate,
@@ -33,8 +37,15 @@ import {
   stripLeadingCognitiveLevelTag,
 } from './cognitiveLevelTagParser';
 
-export { detectSectionHeader, detectSectionHeaderDetailed, extractTextFromPdfDetailed };
-export type { SectionDetectionCandidate, PdfExtractionResult };
+export {
+  detectSectionHeader,
+  detectSectionHeaderDetailed,
+  extractExamHeaderMetadata,
+  extractTextFromPdfDetailed,
+  isExamMetadataLine,
+  isLessonOrExamTitleLine,
+};
+export type { SectionDetectionCandidate, ExamHeaderExtractionResult, PdfExtractionResult };
 
 /**
  * Converts mammoth HTML output into line-oriented rich exam text while strictly preserving
@@ -286,7 +297,10 @@ function isRangeOrInstructionRemainder(rest: string): boolean {
  * - Preserves whitelisted cognitive tags ([NB]/[TH]/[VD]/[VDC]/[M1]-[M4] or paren form) in `headerTag`
  *   while strictly protecting chemical formulas such as [H+], [OH-], [Fe3+], [Cu(NH3)4]2+.
  */
-function matchQuestionStart(rawLine: string): { num: number; rest: string; headerTag?: string } | null {
+function matchQuestionStart(
+  rawLine: string,
+  context?: { isBeforeFirstSection?: boolean; nextLine?: string }
+): { num: number; rest: string; headerTag?: string } | null {
   let line = rawLine.trim();
   if (!line || /^[\-–—=_|.\s]+$/.test(line)) return null;
 
@@ -298,8 +312,13 @@ function matchQuestionStart(rawLine: string): { num: number; rest: string; heade
     }
   }
 
-  // Never allow exam section headers or instruction/range boilerplate to start a question
-  if (isExamHeaderOrInstructionLine(line)) {
+  // Never allow exam headers, metadata banners ("Môn: ...", "Chương trình GDPT 2018"),
+  // or lesson/unit titles ("BÀI 17. ÔN TẬP CHƯƠNG 5: ...") to start a question.
+  if (
+    isExamHeaderOrInstructionLine(line) ||
+    isExamMetadataLine(line) ||
+    isLessonOrExamTitleLine(line, context)
+  ) {
     return null;
   }
   const secCheck = detectSectionHeaderDetailed(line);
@@ -395,7 +414,13 @@ function isJunkInstructionBlock(rawText: string): boolean {
     .map(l => l.trim())
     .filter(Boolean);
   if (nonEmptyLines.length === 0) return true;
-  return nonEmptyLines.every(l => isExamHeaderOrInstructionLine(l) || isSectionSubtitleLine(l));
+  return nonEmptyLines.every(
+    l =>
+      isExamHeaderOrInstructionLine(l) ||
+      isSectionSubtitleLine(l) ||
+      isExamMetadataLine(l) ||
+      isLessonOrExamTitleLine(l)
+  );
 }
 
 /**
@@ -859,15 +884,9 @@ export function parseExamContent(
     .map(l => l.trim())
     .filter(Boolean);
 
-  // 2. Find exam title
-  let title = 'Đề kiểm tra Hóa học';
-  for (let i = 0; i < Math.min(8, lines.length); i++) {
-    const line = lines[i];
-    if (/ĐỀ (THI|KIỂM TRA|KHẢO SÁT|ÔN TẬP)/i.test(line) || /HÓA HỌC/i.test(line)) {
-      title = line.replace(/^[#*_\s\-–—:|]+|[#*_\s\-–—:|]+$/g, '');
-      break;
-    }
-  }
+  // 2. Separate exam header / metadata (title, subject, curriculum, duration) from question body
+  const headerMeta = extractExamHeaderMetadata(lines);
+  const title = headerMeta.title;
 
   // 3. Pre-extract Answer Keys matrix from the full document (including native Word XML tables)
   const answerKeys = extractComprehensiveAnswerKeys(
@@ -916,7 +935,7 @@ export function parseExamContent(
     }
   };
 
-  for (let idx = 0; idx < lines.length; idx++) {
+  for (let idx = headerMeta.bodyStartIndex; idx < lines.length; idx++) {
     const line = lines[idx];
 
     // Stop at end-of-exam markers ("Hết", "ĐÁP ÁN")
@@ -960,7 +979,7 @@ export function parseExamContent(
           continue;
         }
 
-        if (matchQuestionStart(nextLine)) break;
+        if (matchQuestionStart(nextLine, { isBeforeFirstSection: false, nextLine: lines[idx + 2] })) break;
         break;
       }
 
@@ -979,21 +998,22 @@ export function parseExamContent(
       continue;
     }
 
-    // 2. Header Filtering: Always skip exam instruction / boilerplate lines even if an active question block is open
-    //    (e.g. "Thí sinh trả lời từ câu 1 đến câu 6.", "Mỗi câu hỏi thí sinh chỉ chọn một phương án.",
-    //     "Trong mỗi ý a), b), c), d) ở từng câu...")
+    // 2. Header & Metadata Filtering: Always skip exam instruction / boilerplate / metadata lines
     if (isExamHeaderOrInstructionLine(line)) {
       continue;
     }
 
-    // Ignore standalone exam instruction subtitles appearing outside any active question
-    if (!activeBlock && isSectionSubtitleLine(line)) {
+    // Ignore standalone exam instruction subtitles or document metadata appearing outside any active question
+    if (!activeBlock && (isSectionSubtitleLine(line) || isExamMetadataLine(line))) {
       continue;
     }
 
     // 3. Check for Question start STRICTLY at line start:
     //    "Câu 1.", "CÂU 1:", "Bài 1)", "Câu 1 [TH]:", "Câu 1 (VD)..."
-    const qMatch = matchQuestionStart(line);
+    const qMatch = matchQuestionStart(line, {
+      isBeforeFirstSection: activeSection === null,
+      nextLine: lines[idx + 1],
+    });
     if (qMatch) {
       flushActiveBlock();
       if (!activeSection) {
@@ -1008,8 +1028,11 @@ export function parseExamContent(
       continue;
     }
 
-    // Continuation line for active question
+    // Continuation line for active question (never swallow exam metadata lines like "Môn: Hóa học 12 — GDPT 2018")
     if (activeBlock) {
+      if (isExamMetadataLine(line)) {
+        continue;
+      }
       activeBlock.lines.push(line);
     }
   }
@@ -1024,6 +1047,8 @@ export function parseExamContent(
 
   // Track structural mismatch stats per section
   const sectionMismatchCounts = new Map<string, { total: number; mc: number; tf: number; sa: number }>();
+  const hasExplicitPart3Section = sectionTrackers.some(s => s.candidateType === 'part3_short_answer');
+  const hasAnyExplicitSection = sectionTrackers.some(s => s.candidateType !== 'ambiguous');
 
   for (let bIdx = 0; bIdx < questionBlocks.length; bIdx++) {
     const block = questionBlocks[bIdx];
@@ -1036,6 +1061,17 @@ export function parseExamContent(
 
     const mcResult = extractPart1Options(rawContent);
     const hasMCOptions = mcResult.options.length >= 2;
+
+    // Guardrail: When explicit PHẦN I/II/III headers exist in the document, never turn an
+    // unsectioned pre-header block without A/B/C/D or a/b/c/d into a fake "Câu 1 Phần III".
+    if (
+      (!secTracker || secTracker.detectionMethod === 'structure_inferred') &&
+      !hasTFStatements &&
+      !hasMCOptions &&
+      (hasExplicitPart3Section || hasAnyExplicitSection)
+    ) {
+      continue;
+    }
 
     if (!sectionMismatchCounts.has(block.sectionId)) {
       sectionMismatchCounts.set(block.sectionId, { total: 0, mc: 0, tf: 0, sa: 0 });
@@ -1242,7 +1278,12 @@ export function parseExamContent(
   }
 
   // Finalize DetectedExamSection array with accurate counts & resolved dominant type for ambiguous sections
-  const detectedSections: DetectedExamSection[] = sectionTrackers.map(sec => {
+  const detectedSections: DetectedExamSection[] = sectionTrackers
+    .filter(sec => {
+      if (sec.detectionMethod !== 'structure_inferred') return true;
+      return questions.some(q => q.sectionId === sec.id);
+    })
+    .map(sec => {
     const secQs = questions.filter(q => q.sectionId === sec.id);
     const stat = sectionMismatchCounts.get(sec.id);
 
