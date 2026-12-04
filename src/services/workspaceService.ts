@@ -87,7 +87,8 @@ function safeDocId(raw: string): string {
 
 export async function fetchTeacherWorkspaceFromFirestore(
   uid: string,
-  teacherEmail?: string
+  teacherEmail?: string,
+  options?: { isAdmin?: boolean }
 ): Promise<TeacherWorkspaceData> {
   if (firebaseInitError || !uid) {
     return {
@@ -102,11 +103,17 @@ export async function fetchTeacherWorkspaceFromFirestore(
     };
   }
 
+  const fetchSubsPromise = options?.isAdmin
+    ? getDocs(collection(db, 'submissions')).catch(() =>
+        getDocs(query(collection(db, 'submissions'), where('ownerId', '==', uid)))
+      )
+    : getDocs(query(collection(db, 'submissions'), where('ownerId', '==', uid)));
+
   const [qSnap, fSnap, eSnap, sSnap, cSnap, enSnap, uSnap, subSnap, hubClasses] = await Promise.all([
     getDocs(query(collection(db, 'questions'), where('ownerId', '==', uid))),
     getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid))),
     getDocs(query(collection(db, 'exams'), where('ownerId', '==', uid))),
-    getDocs(query(collection(db, 'submissions'), where('ownerId', '==', uid))),
+    fetchSubsPromise,
     getDocs(query(collection(db, 'classes'), where('ownerId', '==', uid))),
     getDocs(query(collection(db, 'classEnrollments'), where('teacherId', '==', uid))),
     getDocs(query(collection(db, 'uploadRecords'), where('ownerId', '==', uid))),
@@ -115,8 +122,11 @@ export async function fetchTeacherWorkspaceFromFirestore(
   ]);
 
   const submissions = sSnap.docs
-    .map((d) => d.data() as StudentSubmission)
-    .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime());
+    .map((d) => {
+      const data = d.data() as StudentSubmission;
+      return { ...data, id: data.id || d.id };
+    })
+    .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
 
   const exams = eSnap.docs
     .map((d) => {

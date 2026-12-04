@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Exam, StudentSubmission } from '../../types';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ClassEnrollment, Exam, StudentSubmission } from '../../types';
 import {
   BarChart3,
   ArrowLeft,
@@ -17,18 +17,24 @@ import {
   Eye,
   ShieldCheck,
   AlertTriangle,
+  Database,
+  RotateCcw,
 } from 'lucide-react';
 import { exportExamResultsToExcel } from '../../utils/excelExport';
 import { getEffectiveAnswerReviewConfig } from '../../services/examSecurityApi';
 import { evaluateExamAttemptDetails } from '../../utils/gradingEngine';
 import { getUnifiedExamCode, normalizePublicExamCode } from '../../utils/urlHelper';
+import { reconcileExamSubmissions } from '../../utils/submissionMatcher';
 
 interface ExamResultsProps {
   exam?: Exam;
   exams?: Exam[];
   submissions: StudentSubmission[];
+  allSubmissions?: StudentSubmission[];
+  enrollments?: ClassEnrollment[];
   currentUserId?: string;
   isAdmin?: boolean;
+  syncError?: string | null;
   onSelectExam?: (examId: string) => void;
   onInspectSubmission?: (submission: StudentSubmission) => void;
   onBack: () => void;
@@ -59,6 +65,10 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
   exam,
   exams = [],
   submissions,
+  allSubmissions,
+  enrollments = [],
+  isAdmin = false,
+  syncError = null,
   onSelectExam,
   onInspectSubmission,
   onBack,
@@ -71,12 +81,53 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
   const [selectedClass, setSelectedClass] = useState<string>('all');
   const [scoreFilter, setScoreFilter] = useState<ScoreRangeFilter>('all');
   const [sortBy, setSortBy] = useState<SortOption>('submitted_desc');
+  const [showReconciliationPanel, setShowReconciliationPanel] = useState(false);
+  const [includeOrphanedInStats, setIncludeOrphanedInStats] = useState(false);
+
+  // Reset bộ lọc khi chuyển sang đề thi khác để tránh bộ lọc cũ ẩn nhầm bài nộp
+  useEffect(() => {
+    setSearchTerm('');
+    setSelectedClass('all');
+    setScoreFilter('all');
+    setIncludeOrphanedInStats(false);
+  }, [exam?.id]);
+
+  const reconciliation = useMemo(
+    () =>
+      reconcileExamSubmissions(exam, allSubmissions ?? submissions, enrollments, {
+        includeCrossOwnerForAdmin: isAdmin,
+      }),
+    [exam, allSubmissions, submissions, enrollments, isAdmin]
+  );
+
+  const discrepancyCount =
+    reconciliation.orphanedSubmissions.length + reconciliation.hubOnlyRecords.length;
+
+  const effectiveSubmissions = useMemo(() => {
+    if (!includeOrphanedInStats || reconciliation.orphanedSubmissions.length === 0) {
+      return reconciliation.matchedSubmissions.length > 0
+        ? reconciliation.matchedSubmissions
+        : submissions;
+    }
+    const map = new Map<string, StudentSubmission>();
+    for (const s of reconciliation.matchedSubmissions) {
+      map.set(s.id || s.attemptId || `${s.studentId}_${s.submittedAt}`, s);
+    }
+    for (const item of reconciliation.orphanedSubmissions) {
+      const s = item.submission;
+      const key = s.id || s.attemptId || `${s.studentId}_${s.submittedAt}`;
+      if (!map.has(key)) map.set(key, s);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || '')
+    );
+  }, [includeOrphanedInStats, reconciliation, submissions]);
 
   const countsBySubmissionId = useMemo(() => {
     const map = new Map<string, { correct: number; wrong: number; unanswered: number }>();
     if (!exam) return map;
 
-    for (const sub of submissions) {
+    for (const sub of effectiveSubmissions) {
       if (
         typeof sub.correctQuestionsCount === 'number' &&
         typeof sub.wrongQuestionsCount === 'number' &&
@@ -97,10 +148,10 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
       }
     }
     return map;
-  }, [exam, submissions]);
+  }, [exam, effectiveSubmissions]);
 
   const filteredAndSortedSubs = useMemo(() => {
-    const filtered = submissions.filter((s) => {
+    const filtered = effectiveSubmissions.filter((s) => {
       if (selectedClass !== 'all' && s.studentClass !== selectedClass) return false;
 
       if (scoreFilter === 'under5' && s.totalScore >= 5.0) return false;
@@ -139,7 +190,7 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
           return (Date.parse(b.submittedAt || '') || 0) - (Date.parse(a.submittedAt || '') || 0);
       }
     });
-  }, [submissions, selectedClass, scoreFilter, searchTerm, sortBy]);
+  }, [effectiveSubmissions, selectedClass, scoreFilter, searchTerm, sortBy]);
 
   if (!exam) {
     return (
@@ -162,35 +213,36 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
     );
   }
 
-  const totalStudents = submissions.length;
+  const totalStudents = effectiveSubmissions.length;
   const avgScore =
     totalStudents > 0
-      ? (submissions.reduce((acc, s) => acc + s.totalScore, 0) / totalStudents).toFixed(2)
+      ? (effectiveSubmissions.reduce((acc, s) => acc + s.totalScore, 0) / totalStudents).toFixed(2)
       : '0.00';
-  const passCount = submissions.filter((s) => s.totalScore >= 5.0).length;
+  const passCount = effectiveSubmissions.filter((s) => s.totalScore >= 5.0).length;
   const passRate = totalStudents > 0 ? ((passCount / totalStudents) * 100).toFixed(0) : '0';
-  const highest = totalStudents > 0 ? Math.max(...submissions.map((s) => s.totalScore)).toFixed(2) : '0.00';
-  const lowest = totalStudents > 0 ? Math.min(...submissions.map((s) => s.totalScore)).toFixed(2) : '0.00';
+  const highest = totalStudents > 0 ? Math.max(...effectiveSubmissions.map((s) => s.totalScore)).toFixed(2) : '0.00';
+  const lowest = totalStudents > 0 ? Math.min(...effectiveSubmissions.map((s) => s.totalScore)).toFixed(2) : '0.00';
 
   const dist = {
-    under5: submissions.filter((s) => s.totalScore < 5.0).length,
-    from5to65: submissions.filter((s) => s.totalScore >= 5.0 && s.totalScore < 6.5).length,
-    from65to8: submissions.filter((s) => s.totalScore >= 6.5 && s.totalScore < 8.0).length,
-    from8to9: submissions.filter((s) => s.totalScore >= 8.0 && s.totalScore < 9.0).length,
-    from9to10: submissions.filter((s) => s.totalScore >= 9.0).length,
+    under5: effectiveSubmissions.filter((s) => s.totalScore < 5.0).length,
+    from5to65: effectiveSubmissions.filter((s) => s.totalScore >= 5.0 && s.totalScore < 6.5).length,
+    from65to8: effectiveSubmissions.filter((s) => s.totalScore >= 6.5 && s.totalScore < 8.0).length,
+    from8to9: effectiveSubmissions.filter((s) => s.totalScore >= 8.0 && s.totalScore < 9.0).length,
+    from9to10: effectiveSubmissions.filter((s) => s.totalScore >= 9.0).length,
   };
 
-  const classes = Array.from(new Set(submissions.map((s) => s.studentClass))).filter(Boolean).sort();
+  const classes = Array.from(new Set(effectiveSubmissions.map((s) => s.studentClass))).filter(Boolean).sort();
   const normalizedPublicCode = normalizePublicExamCode(exam.publicCode);
 
   const policy = getEffectiveAnswerReviewConfig(exam);
   const qualifiedCount = policy.allowAnswerReview
-    ? submissions.filter((s) => Math.round(s.totalScore * 100) >= Math.round(policy.answerReviewMinScore * 100)).length
+    ? effectiveSubmissions.filter((s) => Math.round(s.totalScore * 100) >= Math.round(policy.answerReviewMinScore * 100)).length
     : 0;
   const belowFloorCount = totalStudents - qualifiedCount;
+  const hasActiveFilter = selectedClass !== 'all' || scoreFilter !== 'all' || searchTerm.trim().length > 0;
 
   const handleExport = () => {
-    exportExamResultsToExcel(exam, filteredAndSortedSubs.length > 0 ? filteredAndSortedSubs : submissions);
+    exportExamResultsToExcel(exam, filteredAndSortedSubs.length > 0 ? filteredAndSortedSubs : effectiveSubmissions);
   };
 
   return (
@@ -293,6 +345,27 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
 
             <button
               type="button"
+              onClick={() => setShowReconciliationPanel((prev) => !prev)}
+              className={`min-h-[42px] px-3.5 py-2 rounded-xl border text-xs sm:text-sm font-semibold transition-all flex items-center gap-1.5 ${
+                discrepancyCount > 0
+                  ? 'border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900'
+                  : showReconciliationPanel
+                  ? 'border-teal-300 bg-teal-50 text-teal-800'
+                  : 'border-slate-300 bg-white hover:bg-slate-50 text-slate-700'
+              }`}
+              title="Đối soát bài nộp lệch mã/phiên bản đề hoặc thiếu bản ghi tổng hợp từ Hub"
+            >
+              <Database className="w-4 h-4" />
+              <span>Đối soát</span>
+              {discrepancyCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-amber-600 text-white text-[11px] font-bold tabular-nums">
+                  {discrepancyCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={handleExport}
               className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold shadow-xs transition-all flex items-center gap-1.5"
             >
@@ -302,6 +375,214 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Firestore Sync Error Banner */}
+      {syncError && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-900">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Cảnh báo đồng bộ dữ liệu bài nộp từ Firestore</p>
+              <p className="text-rose-700 mt-0.5">{syncError}</p>
+            </div>
+          </div>
+          {onRefresh && (
+            <button
+              type="button"
+              onClick={() => void onRefresh()}
+              disabled={isRefreshing}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-semibold"
+            >
+              Thử đồng bộ lại
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Automatic Discrepancy Notice Banner (when panel is collapsed) */}
+      {!showReconciliationPanel && discrepancyCount > 0 && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">
+                Phát hiện {discrepancyCount} bản ghi liên quan cần đối soát cho đề thi này
+              </p>
+              <p className="text-amber-800 mt-0.5">
+                {reconciliation.orphanedSubmissions.length > 0 &&
+                  `${reconciliation.orphanedSubmissions.length} bài nộp trùng tên đề nhưng lệch mã/ID/chủ sở hữu`}
+                {reconciliation.orphanedSubmissions.length > 0 &&
+                  reconciliation.hubOnlyRecords.length > 0 &&
+                  ' • '}
+                {reconciliation.hubOnlyRecords.length > 0 &&
+                  `${reconciliation.hubOnlyRecords.length} học sinh đã ghi nhận điểm trên Hub nhưng thiếu bản ghi trong bảng submissions`}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowReconciliationPanel(true)}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+          >
+            Mở bảng đối soát
+          </button>
+        </div>
+      )}
+
+      {/* Submission Reconciliation & Audit Panel */}
+      {showReconciliationPanel && (
+        <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Database className="w-4 h-4 text-teal-600" />
+                <span>Đối soát dữ liệu bài nộp &amp; trạng thái đồng bộ</span>
+              </h3>
+              <p className="text-slate-500 mt-0.5">
+                Kiểm tra khóa định danh đề thi, trạng thái bài nộp và đối chiếu chéo với sổ điểm Hub.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {reconciliation.orphanedSubmissions.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setIncludeOrphanedInStats((prev) => !prev)}
+                  className={`px-3 py-1.5 rounded-lg font-semibold border transition-colors ${
+                    includeOrphanedInStats
+                      ? 'bg-teal-600 border-teal-600 text-white'
+                      : 'bg-teal-50 border-teal-200 text-teal-800 hover:bg-teal-100'
+                  }`}
+                >
+                  {includeOrphanedInStats
+                    ? 'Đang gộp bài lệch mã vào bảng thống kê'
+                    : `Gộp ${reconciliation.orphanedSubmissions.length} bài lệch mã vào thống kê`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowReconciliationPanel(false)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 font-semibold"
+              >
+                Đóng
+              </button>
+            </div>
+          </div>
+
+          {/* Exam Identity Keys & Status Breakdown */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+              <p className="font-bold text-slate-800">Khóa truy vấn của đề thi đang xem</p>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] font-mono text-slate-600">
+                <span>exam.id: <b className="text-slate-900">{exam.id}</b></span>
+                <span>exam.code: <b className="text-slate-900">{exam.code}</b></span>
+                <span>publicCode: <b className="text-slate-900">{exam.publicCode || '—'}</b></span>
+                <span>Trạng thái: <b className={exam.isPublished ? 'text-emerald-700' : 'text-rose-700'}>{exam.isPublished ? 'Đang mở thi' : 'Bản nháp (Chưa mở)'}</b></span>
+                <span className="col-span-2 truncate">ownerId: <b className="text-slate-900">{exam.ownerId || '—'}</b></span>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+              <p className="font-bold text-slate-800">Phân loại bài nộp đã khớp ({reconciliation.matchedSubmissions.length})</p>
+              <div className="flex flex-wrap gap-2 text-[11px] tabular-nums">
+                <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-semibold">
+                  Hoàn thành: {reconciliation.statusCounts.completed}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-semibold">
+                  Hết giờ tự nộp: {reconciliation.statusCounts.timedOut}
+                </span>
+                {reconciliation.statusCounts.inProgress > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 font-semibold">
+                    Chưa hoàn tất (in_progress): {reconciliation.statusCounts.inProgress}
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 font-semibold">
+                  Chấm trên server: {reconciliation.statusCounts.serverGraded}
+                </span>
+                {reconciliation.statusCounts.localOnly > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 font-semibold">
+                    Chấm cục bộ/thi thử: {reconciliation.statusCounts.localOnly}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Orphaned / Version-drifted Submissions */}
+          {reconciliation.orphanedSubmissions.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+              <p className="font-bold text-amber-950">
+                1. Bài nộp cùng tên đề nhưng lệch mã / phiên bản / chủ sở hữu ({reconciliation.orphanedSubmissions.length})
+              </p>
+              <div className="divide-y divide-amber-200/70">
+                {reconciliation.orphanedSubmissions.map(({ submission: sub, mismatchReason }) => (
+                  <div
+                    key={sub.id}
+                    className="py-2 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <span className="font-bold text-slate-900">{sub.studentName}</span>
+                      <span className="text-slate-600 ml-1.5">({sub.studentClass || '—'})</span>
+                      <span className="font-bold text-teal-800 ml-2">{sub.totalScore.toFixed(2)}đ</span>
+                      <p className="text-[11px] text-amber-900 mt-0.5">{mismatchReason}</p>
+                    </div>
+                    {onInspectSubmission && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectSubmission(sub)}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-amber-950 font-semibold inline-flex items-center gap-1"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Xem bài</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Hub-only Student Records Missing From Firestore submissions */}
+          {reconciliation.hubOnlyRecords.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200 space-y-2">
+              <p className="font-bold text-rose-950">
+                2. Học sinh đã ghi nhận điểm trên Hub nhưng thiếu bản ghi ở bảng submissions ({reconciliation.hubOnlyRecords.length})
+              </p>
+              <div className="divide-y divide-rose-200/70">
+                {reconciliation.hubOnlyRecords.map((item) => (
+                  <div
+                    key={`${item.enrollmentId}_${item.testResult.id}`}
+                    className="py-2 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div>
+                      <span className="font-bold text-slate-900">{item.studentName}</span>
+                      <span className="text-slate-600 ml-1.5">({item.classCode})</span>
+                      <span className="font-bold text-rose-800 ml-2">
+                        {item.testResult.score.toFixed(2)}/{item.testResult.maxScore}đ
+                      </span>
+                      <p className="text-[11px] text-rose-800 font-mono mt-0.5">
+                        submissionId: {item.testResult.submissionId || '—'} • examCode: {item.testResult.examCode || '—'} • nộp lúc:{' '}
+                        {item.testResult.submittedAt
+                          ? new Date(item.testResult.submittedAt).toLocaleString('vi-VN')
+                          : '—'}
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {reconciliation.orphanedSubmissions.length === 0 &&
+            reconciliation.hubOnlyRecords.length === 0 && (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  Không phát hiện bài nộp lệch mã/phiên bản hoặc sai lệch với sổ điểm Hub trong dữ liệu đã tải.
+                </span>
+              </div>
+            )}
+        </div>
+      )}
 
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3.5 tabular-nums">
@@ -517,9 +798,39 @@ export const ExamResults: React.FC<ExamResultsProps> = ({
               {filteredAndSortedSubs.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="py-10 text-center text-slate-500">
-                    {totalStudents === 0
-                      ? 'Chưa có bài thi nào được nộp cho đề này.'
-                      : 'Không có bài nộp nào khớp với bộ lọc đang chọn.'}
+                    {totalStudents === 0 ? (
+                      <div className="space-y-2">
+                        <p>Chưa có bài thi nào được nộp khớp với đề này.</p>
+                        {discrepancyCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowReconciliationPanel(true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold text-xs"
+                          >
+                            <Database className="w-3.5 h-3.5" />
+                            <span>Xem {discrepancyCount} bản ghi phát hiện khi đối soát</span>
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        <p>Không có bài nộp nào khớp với bộ lọc đang chọn.</p>
+                        {hasActiveFilter && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedClass('all');
+                              setScoreFilter('all');
+                              setSearchTerm('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Xóa bộ lọc ({totalStudents} bài nộp đang bị ẩn)</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </td>
                 </tr>
               ) : (

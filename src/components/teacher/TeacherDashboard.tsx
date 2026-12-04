@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { getUserGreeting } from '../../constants/brand';
 import { getUnifiedExamCode } from '../../utils/urlHelper';
+import { doesSubmissionMatchExam } from '../../utils/submissionMatcher';
 import { ExamShareModal } from '../common/ExamShareModal';
 
 interface TeacherDashboardProps {
@@ -363,7 +364,11 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               </div>
             ) : (
               recentExams.map((exam) => {
-                const examSubs = submissions.filter((s) => s.examId === exam.id);
+                const isAdminViewer =
+                  currentUser.role === 'super_admin' || currentUser.role === 'admin';
+                const examSubs = submissions.filter((s) =>
+                  doesSubmissionMatchExam(s, exam, { ignoreOwnerMismatch: isAdminViewer })
+                );
                 const formattedCreated = formatViDateTime(exam.createdAt);
                 const unifiedCode = getUnifiedExamCode(exam);
                 return (

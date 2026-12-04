@@ -61,6 +61,7 @@ import {
   normalizeExamCode,
   normalizePublicExamCode,
 } from '../../utils/urlHelper';
+import { doesSubmissionMatchExam } from '../../utils/submissionMatcher';
 import { syncExamToFirestore } from '../../services/firebase';
 import {
   requestExamCityShare,
@@ -669,14 +670,13 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
       normalizePublicExamCode(exam.publicCode) ||
       normalizePublicExamCode(exam.slug) ||
       normalizePublicExamCode(exam.code);
-    const examSubs = submissions.filter((s) => {
-      if (s.examId === exam.id) return true;
-      const subCode = normalizeExamCode(s.examCode);
-      const matchesCode =
-        (cleanExamCode && subCode === cleanExamCode) ||
-        (unifiedCode && subCode === normalizeExamCode(unifiedCode));
-      return Boolean(matchesCode && (!s.ownerId || !exam.ownerId || s.ownerId === exam.ownerId));
-    });
+    const isAdminViewer =
+      userRole === 'admin' ||
+      currentUser?.role === 'super_admin' ||
+      currentUser?.role === 'admin';
+    const examSubs = submissions.filter((s) =>
+      doesSubmissionMatchExam(s, exam, { ignoreOwnerMismatch: isAdminViewer })
+    );
     const isCopied = copiedCode === unifiedCode;
     const policy = getEffectiveAnswerReviewConfig(exam);
     const qualifiedCount = policy.allowAnswerReview

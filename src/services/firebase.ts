@@ -852,14 +852,31 @@ export async function fetchTeacherExamsFromFirestore(uid: string): Promise<Exam[
   }
 }
 
-export async function fetchTeacherSubmissionsFromFirestore(uid: string): Promise<StudentSubmission[]> {
+export async function fetchTeacherSubmissionsFromFirestore(
+  uid: string,
+  options?: { isAdmin?: boolean }
+): Promise<StudentSubmission[]> {
   if (firebaseInitError || !uid) return [];
+  const mapSnap = (snap: Awaited<ReturnType<typeof getDocs>>) =>
+    snap.docs
+      .map((d) => {
+        const data = d.data() as StudentSubmission;
+        return { ...data, id: data.id || d.id };
+      })
+      .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
+
   try {
+    if (options?.isAdmin) {
+      try {
+        const allSnap = await getDocs(collection(db, 'submissions'));
+        return mapSnap(allSnap);
+      } catch (adminErr) {
+        console.warn('[HQTest Firestore] Admin full submissions query fallback to ownerId:', adminErr);
+      }
+    }
     const q = query(collection(db, 'submissions'), where('ownerId', '==', uid));
     const snap = await getDocs(q);
-    return snap.docs
-      .map((d) => d.data() as StudentSubmission)
-      .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
+    return mapSnap(snap);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'submissions');
   }
@@ -868,25 +885,62 @@ export async function fetchTeacherSubmissionsFromFirestore(uid: string): Promise
 export function subscribeTeacherSubmissions(
   uid: string,
   onUpdate: (subs: StudentSubmission[]) => void,
-  onError?: (err: unknown) => void
+  onError?: (err: unknown) => void,
+  options?: { isAdmin?: boolean }
 ): Unsubscribe {
   if (firebaseInitError || !uid) {
     return () => {};
   }
-  const q = query(collection(db, 'submissions'), where('ownerId', '==', uid));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs
-        .map((d) => d.data() as StudentSubmission)
-        .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
-      onUpdate(list);
-    },
-    (error) => {
-      console.warn('[HQTest Firestore] Lỗi lắng nghe submissions realtime:', error);
-      onError?.(error);
+
+  let activeUnsub: Unsubscribe | null = null;
+  let disposed = false;
+
+  const startListener = (useAllScope: boolean) => {
+    const q = useAllScope
+      ? collection(db, 'submissions')
+      : query(collection(db, 'submissions'), where('ownerId', '==', uid));
+
+    activeUnsub = onSnapshot(
+      q,
+      (snap) => {
+        if (disposed) return;
+        const list = snap.docs
+          .map((d) => {
+            const data = d.data() as StudentSubmission;
+            return { ...data, id: data.id || d.id };
+          })
+          .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
+        onUpdate(list);
+      },
+      (error) => {
+        if (disposed) return;
+        if (useAllScope) {
+          console.warn(
+            '[HQTest Firestore] Admin realtime submissions listener fallback to ownerId:',
+            error
+          );
+          if (activeUnsub) {
+            activeUnsub();
+            activeUnsub = null;
+          }
+          startListener(false);
+          return;
+        }
+        console.warn('[HQTest Firestore] Lỗi lắng nghe submissions realtime:', error);
+        onError?.(error);
+      }
+    );
+  };
+
+  startListener(Boolean(options?.isAdmin));
+
+  return () => {
+    disposed = true;
+    if (activeUnsub) {
+      activeUnsub();
+      activeUnsub = null;
     }
-  );
+  };
 }
 
 // --- Public Student Lookup & Submission ---

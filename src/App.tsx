@@ -92,7 +92,10 @@ import type { ParsedRosterRow } from './services/classRosterExcelService';
 import { canMoveFolder, normalizeFolderId } from './utils/folderTree';
 import { joinClassByCode } from './services/authService';
 import { gradeSubmission } from './utils/gradingEngine';
+import { doesSubmissionMatchExam } from './utils/submissionMatcher';
 import { useAuth } from './contexts/AuthContext';
+
+const PENDING_CLOUD_SUBMIT_STORAGE_KEY = 'hqtest_pending_cloud_submit_v1';
 
 // Auth Components
 import { AuthPortal } from './components/auth/AuthPortal';
@@ -243,13 +246,22 @@ export default function App() {
   const [reviewingSubmissionForTeacher, setReviewingSubmissionForTeacher] = useState<StudentSubmission | null>(null);
   const [isRefreshingSubmissions, setIsRefreshingSubmissions] = useState(false);
   const [lastSubmissionsSyncAt, setLastSubmissionsSyncAt] = useState<string | null>(null);
+  const [submissionsSyncError, setSubmissionsSyncError] = useState<string | null>(null);
   const [submitSyncError, setSubmitSyncError] = useState<string | null>(null);
   const [isRetryingSubmit, setIsRetryingSubmit] = useState(false);
   const [pendingCloudSubmitPayload, setPendingCloudSubmitPayload] = useState<{
     exam: Exam;
     rawSubmission: StudentSubmission;
     ownerId: string;
-  } | null>(null);
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const raw = window.localStorage.getItem(PENDING_CLOUD_SUBMIT_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
 
   // Preload questions & folder target for ExamCreator + persistent active folder explorer state
   const [currentFolderId, setCurrentFolderId] = useState<string | null>(null);
@@ -316,13 +328,16 @@ export default function App() {
     setIsLoadingWorkspace(true);
     try {
       if (isTeacherOrAdminRole(user.role)) {
-        const ws = await fetchTeacherWorkspaceFromFirestore(uid, user.email);
+        const ws = await fetchTeacherWorkspaceFromFirestore(uid, user.email, {
+          isAdmin: isSuperAdminUser(user),
+        });
         setQuestions(ws.questions);
         setFolders(ws.folders);
         setCustomSubjects(ws.subjects || []);
         setExams(ws.exams);
         setSubmissions(ws.submissions);
         setLastSubmissionsSyncAt(new Date().toISOString());
+        setSubmissionsSyncError(null);
         setClasses(ws.classes);
         setEnrollments(ws.enrollments);
 
@@ -455,31 +470,50 @@ export default function App() {
       return;
     }
 
-    const unsubscribe = subscribeTeacherSubmissions(activeUid, (liveSubs) => {
-      setSubmissions(liveSubs);
-      StorageService.saveSubmissions(liveSubs, activeUid);
-      setLastSubmissionsSyncAt(new Date().toISOString());
-    });
+    const isAdminScope = isSuperAdminUser(userProfile);
+    const unsubscribe = subscribeTeacherSubmissions(
+      activeUid,
+      (liveSubs) => {
+        setSubmissions(liveSubs);
+        StorageService.saveSubmissions(liveSubs, activeUid);
+        setLastSubmissionsSyncAt(new Date().toISOString());
+        setSubmissionsSyncError(null);
+      },
+      (err) => {
+        const errMsg =
+          (err as { message?: string } | undefined)?.message ||
+          'Mất kết nối lắng nghe bài nộp realtime từ Firestore.';
+        setSubmissionsSyncError(errMsg);
+      },
+      { isAdmin: isAdminScope }
+    );
 
     return () => {
       unsubscribe();
     };
-  }, [authState, activeUid, userProfile?.role]);
+  }, [authState, activeUid, userProfile]);
 
   const handleRefreshTeacherSubmissions = useCallback(async () => {
     if (!activeUid) return;
     setIsRefreshingSubmissions(true);
     try {
-      const fresh = await fetchTeacherSubmissionsFromFirestore(activeUid);
+      const fresh = await fetchTeacherSubmissionsFromFirestore(activeUid, {
+        isAdmin: isSuperAdminUser(userProfile),
+      });
       setSubmissions(fresh);
       StorageService.saveSubmissions(fresh, activeUid);
       setLastSubmissionsSyncAt(new Date().toISOString());
+      setSubmissionsSyncError(null);
     } catch (err) {
       console.warn('[HQTest] Không thể làm mới danh sách bài nộp:', err);
+      setSubmissionsSyncError(
+        (err as { message?: string } | undefined)?.message ||
+          'Không thể đồng bộ lại danh sách bài nộp từ Firestore.'
+      );
     } finally {
       setIsRefreshingSubmissions(false);
     }
-  }, [activeUid]);
+  }, [activeUid, userProfile]);
 
   const reloadDataFromStorage = useCallback(() => {
     if (!activeUid) return;
@@ -1284,7 +1318,7 @@ export default function App() {
 
     if (activeExamForTaking) {
       const teacherMaster =
-        userProfile?.role === 'teacher'
+        isTeacherOrAdminRole(userProfile?.role)
           ? exams.find((e) => e.id === activeExamForTaking.id)
           : undefined;
       const resolvedOwnerId = activeExamOwnerId || activeExamForTaking.ownerId;
@@ -1345,11 +1379,20 @@ export default function App() {
             serverRes.error ||
             'Không thể kết nối máy chủ chấm điểm để ghi nhận bài làm. Vui lòng thử nộp lại.';
           setSubmitSyncError(errMessage);
-          setPendingCloudSubmitPayload({
+          const retryPayload = {
             exam: activeExamForTaking,
             rawSubmission,
             ownerId: resolvedOwnerId,
-          });
+          };
+          setPendingCloudSubmitPayload(retryPayload);
+          try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+              window.localStorage.setItem(
+                PENDING_CLOUD_SUBMIT_STORAGE_KEY,
+                JSON.stringify(retryPayload)
+              );
+            }
+          } catch {}
           nextReviewCheck = {
             allowed: false,
             reason: 'server_unavailable',
@@ -1456,6 +1499,11 @@ export default function App() {
       if (serverRes.ok && serverRes.submission) {
         setSubmitSyncError(null);
         setPendingCloudSubmitPayload(null);
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.removeItem(PENDING_CLOUD_SUBMIT_STORAGE_KEY);
+          }
+        } catch {}
         setReviewSubmission(serverRes.submission);
         setReviewAnswerCheck(serverRes.answerReviewCheck || null);
         setReviewExamOverride(sanitizeExamForStudent(exam));
@@ -2091,14 +2139,12 @@ export default function App() {
 
             {activeTab === 'exam_results' && (() => {
               const targetExam = exams.find((e) => e.id === selectedExamIdForResults) || exams[0];
-              const cleanTargetCode = targetExam ? normalizeExamCode(targetExam.code) : '';
+              const isAdminMode = isSuperAdminUser(userProfile);
               const examSubs = targetExam
-                ? submissions.filter(
-                    (s) =>
-                      s.examId === targetExam.id ||
-                      (cleanTargetCode &&
-                        normalizeExamCode(s.examCode) === cleanTargetCode &&
-                        (!s.ownerId || !targetExam.ownerId || s.ownerId === targetExam.ownerId))
+                ? submissions.filter((s) =>
+                    doesSubmissionMatchExam(s, targetExam, {
+                      ignoreOwnerMismatch: isAdminMode,
+                    })
                   )
                 : [];
               return (
@@ -2106,8 +2152,11 @@ export default function App() {
                   exam={targetExam}
                   exams={exams}
                   submissions={examSubs}
+                  allSubmissions={submissions}
+                  enrollments={enrollments}
                   currentUserId={activeUid}
-                  isAdmin={isSuperAdminUser(userProfile)}
+                  isAdmin={isAdminMode}
+                  syncError={submissionsSyncError}
                   onSelectExam={(examId) => setSelectedExamIdForResults(examId)}
                   onInspectSubmission={(sub) => {
                     setReviewingSubmissionForTeacher(sub);

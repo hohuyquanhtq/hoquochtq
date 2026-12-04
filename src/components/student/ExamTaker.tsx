@@ -326,7 +326,7 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
     }));
   };
 
-  const handleSubmit = (autoTimeout = false) => {
+  const handleSubmit = async (autoTimeout = false) => {
     if (isSubmitting) return;
     setIsSubmitting(true);
 
@@ -336,12 +336,6 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
         spread: 70,
         origin: { y: 0.6 },
       });
-    } catch {}
-
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.removeItem(storageKey);
-      }
     } catch {}
 
     const submission = gradeSubmission(
@@ -359,7 +353,15 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
       submission.status = 'timed_out';
     }
 
-    onFinishExam(submission);
+    try {
+      await Promise.resolve(onFinishExam(submission));
+    } finally {
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.removeItem(storageKey);
+        }
+      } catch {}
+    }
   };
 
   handleSubmitRef.current = handleSubmit;
