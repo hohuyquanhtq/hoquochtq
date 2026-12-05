@@ -21,11 +21,17 @@ import {
   EyeOff,
   KeyRound,
   LogIn,
+  RotateCcw,
 } from 'lucide-react';
-import { Exam, User } from '../../types';
+import { Exam, StudentSubmission, User } from '../../types';
 import { APP_CONFIG } from '../../constants/brand';
 import { verifyExamPasswordOnServer } from '../../services/examSecurityApi';
 import { normalizePublicExamCode } from '../../utils/urlHelper';
+import {
+  formatMaxAttemptsLabel,
+  normalizeMaxAttempts,
+  StudentExamAttemptSummary,
+} from '../../utils/examAttempts';
 
 export type ExamLandingStatus =
   | 'loading'
@@ -47,7 +53,10 @@ interface ExamJoinLandingProps {
   status?: ExamLandingStatus;
   statusMessage?: string;
   currentUser?: User | null;
+  attemptSummary?: StudentExamAttemptSummary | null;
+  isTeacherOrAdmin?: boolean;
   onStartExam: (exam: Exam, studentName: string, studentClass: string) => void;
+  onViewLatestSubmission?: (sub: StudentSubmission) => void;
   onPasswordVerified?: (unlockedExam: Exam) => void;
   onRequestLoginForProtectedExam?: () => void;
   onRetryLookup?: () => void;
@@ -61,7 +70,10 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
   status = 'found',
   statusMessage,
   currentUser,
+  attemptSummary,
+  isTeacherOrAdmin = false,
   onStartExam,
+  onViewLatestSubmission,
   onPasswordVerified,
   onRequestLoginForProtectedExam,
   onRetryLookup,
@@ -176,7 +188,7 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
           </div>
 
           <div className="p-6 sm:p-8 space-y-5">
-            <div className="grid grid-cols-3 gap-3 text-center text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center text-xs">
               <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
                 <span className="text-slate-500 block text-[11px]">Thời gian</span>
                 <span className="font-extrabold text-slate-900">{exam.durationMinutes || 45} phút</span>
@@ -189,7 +201,41 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
                 <span className="text-slate-500 block text-[11px]">Thang điểm</span>
                 <span className="font-extrabold text-slate-900">{exam.totalScore || 10.0} điểm</span>
               </div>
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                <span className="text-slate-500 block text-[11px]">Số lượt làm</span>
+                <span className="font-extrabold text-slate-900">
+                  {attemptSummary && !isTeacherOrAdmin
+                    ? attemptSummary.isUnlimited
+                      ? 'Không giới hạn'
+                      : `${attemptSummary.usedAttempts}/${attemptSummary.maxAttempts} lượt`
+                    : formatMaxAttemptsLabel(exam.maxAttempts)}
+                </span>
+              </div>
             </div>
+
+            {!isTeacherOrAdmin && attemptSummary && !attemptSummary.canAttempt && (
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 space-y-3 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Bạn đã hết lượt làm bài cho đề thi này</p>
+                    <p className="text-rose-700 mt-0.5 leading-relaxed">
+                      Bạn đã hoàn thành đủ {attemptSummary.usedAttempts}/{attemptSummary.maxAttempts} lượt làm bài được giáo viên cho phép.
+                    </p>
+                  </div>
+                </div>
+                {attemptSummary.latestSubmission && onViewLatestSubmission && (
+                  <button
+                    type="button"
+                    onClick={() => onViewLatestSubmission(attemptSummary.latestSubmission!)}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Xem lại bài đã nộp gần nhất</span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {!currentUser ? (
               <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 space-y-4">
@@ -409,9 +455,18 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
 
   const safeQuestions = Array.isArray(exam.questions) ? exam.questions : [];
   const hasQuestions = safeQuestions.length > 0;
+  const normalizedMaxAttempts = normalizeMaxAttempts(exam.maxAttempts);
+  const isAttemptBlocked = !isTeacherOrAdmin && Boolean(attemptSummary && !attemptSummary.canAttempt);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isAttemptBlocked && attemptSummary) {
+      setErrorMsg(
+        `Bạn đã hoàn thành đủ ${attemptSummary.usedAttempts}/${attemptSummary.maxAttempts} lượt làm bài cho phép của đề thi này.`
+      );
+      return;
+    }
+
     if (!hasQuestions) {
       setErrorMsg('Đề thi này hiện chưa có câu hỏi nào. Vui lòng liên hệ giáo viên kiểm tra lại.');
       return;
@@ -555,6 +610,73 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
             </div>
           </div>
 
+          {/* Attempt Policy & Student Attempt Counter */}
+          <div
+            className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+              isAttemptBlocked
+                ? 'bg-rose-50 border-rose-200 text-rose-900'
+                : 'bg-slate-50 border-slate-200 text-slate-700'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              <RotateCcw
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  isAttemptBlocked ? 'text-rose-600' : 'text-teal-600'
+                }`}
+              />
+              <div className="space-y-0.5">
+                <p className="font-bold text-slate-900">
+                  Số lượt làm bài được phép:{' '}
+                  <span className={isAttemptBlocked ? 'text-rose-700' : 'text-teal-700'}>
+                    {formatMaxAttemptsLabel(normalizedMaxAttempts)}
+                  </span>
+                </p>
+                {isTeacherOrAdmin ? (
+                  <p className="text-slate-600">
+                    Bạn đang ở chế độ Giáo viên/Quản trị — có thể thi thử không giới hạn số lượt.
+                  </p>
+                ) : attemptSummary ? (
+                  isAttemptBlocked ? (
+                    <p className="text-rose-700 font-medium">
+                      Bạn đã hoàn thành đủ {attemptSummary.usedAttempts}/{attemptSummary.maxAttempts} lượt cho phép nên không thể làm thêm lượt mới.
+                    </p>
+                  ) : attemptSummary.isUnlimited ? (
+                    <p className="text-slate-600">
+                      {attemptSummary.usedAttempts > 0
+                        ? `Bạn đã nộp ${attemptSummary.usedAttempts} lượt. Bắt đầu lần này sẽ là lượt thứ ${attemptSummary.nextAttemptNumber}.`
+                        : 'Bạn có thể làm bài nhiều lần để ôn luyện.'}
+                    </p>
+                  ) : (
+                    <p className="text-slate-600 tabular-nums">
+                      Đã làm <strong className="text-slate-900">{attemptSummary.usedAttempts}/{attemptSummary.maxAttempts}</strong> lượt
+                      {' · '}
+                      Còn lại <strong className="text-teal-700">{attemptSummary.remainingAttempts}</strong> lượt
+                    </p>
+                  )
+                ) : (
+                  <p className="text-slate-600">
+                    Mỗi thí sinh được phép nộp tối đa {formatMaxAttemptsLabel(normalizedMaxAttempts)}.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {attemptSummary?.latestSubmission && onViewLatestSubmission && (
+              <button
+                type="button"
+                onClick={() => onViewLatestSubmission(attemptSummary.latestSubmission!)}
+                className={`px-3.5 py-2 rounded-xl font-bold text-xs inline-flex items-center gap-1.5 shrink-0 transition-colors ${
+                  isAttemptBlocked
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-xs'
+                    : 'bg-white border border-slate-200 hover:bg-slate-100 text-slate-700'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Xem bài đã nộp gần nhất</span>
+              </button>
+            )}
+          </div>
+
           {/* Detailed Instructions */}
           <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-3 text-xs text-slate-700">
             <h3 className="font-bold text-slate-900 text-sm flex items-center gap-2">
@@ -626,9 +748,9 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
 
             <button
               type="submit"
-              disabled={!exam.isPublished || !hasQuestions}
+              disabled={!exam.isPublished || !hasQuestions || isAttemptBlocked}
               className={`w-full py-4 text-white font-extrabold text-sm rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 ${
-                exam.isPublished && hasQuestions
+                exam.isPublished && hasQuestions && !isAttemptBlocked
                   ? 'bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 shadow-blue-500/25 cursor-pointer'
                   : 'bg-slate-400 cursor-not-allowed shadow-none opacity-80'
               }`}
@@ -639,6 +761,10 @@ export const ExamJoinLanding: React.FC<ExamJoinLandingProps> = ({
                   ? 'PHÒNG THI ĐANG TẠM KHÓA'
                   : !hasQuestions
                   ? 'ĐỀ THI CHƯA CÓ CÂU HỎI'
+                  : isAttemptBlocked && attemptSummary
+                  ? `ĐÃ HẾT LƯỢT LÀM BÀI (${attemptSummary.usedAttempts}/${attemptSummary.maxAttempts})`
+                  : !isTeacherOrAdmin && attemptSummary && attemptSummary.usedAttempts > 0
+                  ? `LÀM LẠI BÀI THI — LƯỢT ${attemptSummary.nextAttemptNumber} (${exam.durationMinutes || 45} PHÚT)`
                   : `BẮT ĐẦU LÀM BÀI THI (${exam.durationMinutes || 45} PHÚT)`}
               </span>
             </button>

@@ -50,6 +50,7 @@ import {
   syncExamToFirestore,
   deleteExamFromFirestore,
   fetchTeacherSubmissionsFromFirestore,
+  fetchStudentSubmissionsFromFirestore,
   subscribeTeacherSubmissions,
   sanitizeExamForStudent,
 } from './services/firebase';
@@ -93,6 +94,10 @@ import { canMoveFolder, normalizeFolderId } from './utils/folderTree';
 import { joinClassByCode } from './services/authService';
 import { gradeSubmission } from './utils/gradingEngine';
 import { doesSubmissionMatchExam } from './utils/submissionMatcher';
+import {
+  getStudentExamAttemptSummary,
+  normalizeMaxAttempts,
+} from './utils/examAttempts';
 import { useAuth } from './contexts/AuthContext';
 
 const PENDING_CLOUD_SUBMIT_STORAGE_KEY = 'hqtest_pending_cloud_submit_v1';
@@ -586,6 +591,38 @@ export default function App() {
       void resolveDirectExamByCode(entryToResume.value, entryToResume.kind);
     }
   }, [authState, userProfile, pendingExamEntryAfterAuth, resolveDirectExamByCode]);
+
+  // Refresh live student submissions from Firestore when opening an exam link directly
+  useEffect(() => {
+    if (
+      activeTab !== 'exam_landing' ||
+      !activeUid ||
+      isTeacherOrAdminRole(userProfile?.role)
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void fetchStudentSubmissionsFromFirestore(activeUid).then((cloudSubs) => {
+      if (cancelled || cloudSubs.length === 0) return;
+      setSubmissions((prev) => {
+        const merged = new Map<string, StudentSubmission>();
+        for (const sub of cloudSubs) {
+          merged.set(sub.id, sub);
+        }
+        for (const sub of prev) {
+          if (!merged.has(sub.id)) {
+            merged.set(sub.id, sub);
+          }
+        }
+        return Array.from(merged.values()).sort(
+          (a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || '')
+        );
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeUid, userProfile?.role]);
 
   const resolveDirectExamFromUrl = useCallback(async () => {
     if (typeof window === 'undefined') return;
@@ -1267,6 +1304,24 @@ export default function App() {
 
   // --- Handlers for Student & Exam Taking Actions ---
   const handleStartExam = (exam: Exam, name: string, cls: string, ownerId?: string) => {
+    if (!isTeacherOrAdminRole(userProfile?.role)) {
+      const attemptSummary = getStudentExamAttemptSummary(
+        exam,
+        submissions,
+        activeUid || undefined
+      );
+      if (!attemptSummary.canAttempt) {
+        setDirectJoinExam(sanitizeExamForStudent(exam));
+        setDirectJoinCode(exam.code || '');
+        setDirectJoinEntryKind('examCode');
+        setDirectJoinOwnerId(ownerId || exam.ownerId);
+        setDirectJoinStatus('found');
+        setDirectJoinMessage(undefined);
+        setActiveTab('exam_landing', { skipGuard: true });
+        return;
+      }
+    }
+
     setActiveExamForTaking(sanitizeExamForStudent(exam));
     setActiveExamOwnerId(ownerId || exam.ownerId);
     setActiveStudentName(name);
@@ -1373,26 +1428,29 @@ export default function App() {
           nextReviewCheck = serverRes.answerReviewCheck || null;
           examForReview = sanitizeExamForStudent(activeExamForTaking);
         } else {
-          // Never fabricate a 0-score submission on Firestore; keep student's attempt intact and allow retry
+          // Never fabricate a 0-score submission on Firestore; keep student's attempt intact and allow retry unless attempts are exhausted
           cloudSubmitFailed = true;
+          const isAttemptLimitError = serverRes.code === 'MAX_ATTEMPTS_EXCEEDED';
           const errMessage =
             serverRes.error ||
             'Không thể kết nối máy chủ chấm điểm để ghi nhận bài làm. Vui lòng thử nộp lại.';
           setSubmitSyncError(errMessage);
-          const retryPayload = {
-            exam: activeExamForTaking,
-            rawSubmission,
-            ownerId: resolvedOwnerId,
-          };
-          setPendingCloudSubmitPayload(retryPayload);
-          try {
-            if (typeof window !== 'undefined' && window.localStorage) {
-              window.localStorage.setItem(
-                PENDING_CLOUD_SUBMIT_STORAGE_KEY,
-                JSON.stringify(retryPayload)
-              );
-            }
-          } catch {}
+          if (!isAttemptLimitError) {
+            const retryPayload = {
+              exam: activeExamForTaking,
+              rawSubmission,
+              ownerId: resolvedOwnerId,
+            };
+            setPendingCloudSubmitPayload(retryPayload);
+            try {
+              if (typeof window !== 'undefined' && window.localStorage) {
+                window.localStorage.setItem(
+                  PENDING_CLOUD_SUBMIT_STORAGE_KEY,
+                  JSON.stringify(retryPayload)
+                );
+              }
+            } catch {}
+          }
           nextReviewCheck = {
             allowed: false,
             reason: 'server_unavailable',
@@ -1437,9 +1495,19 @@ export default function App() {
       }
     }
 
+    if (!cloudSubmitFailed) {
+      if (activeUid) {
+        StorageService.addSubmission(finalSubmission, activeUid);
+        setSubmissions(StorageService.getSubmissions(undefined, activeUid));
+      } else {
+        setSubmissions((prev) => [
+          finalSubmission,
+          ...prev.filter((s) => s.id !== finalSubmission.id),
+        ]);
+      }
+    }
+
     if (activeUid && !cloudSubmitFailed) {
-      StorageService.addSubmission(finalSubmission, activeUid);
-      setSubmissions(StorageService.getSubmissions(undefined, activeUid));
 
       // Sync exam result into dbHub -> hub_learning_profiles/${classCode}_${stt} by studentUid
       if (!nextIsTeacherPreview && userProfile?.role === 'student') {
@@ -1721,70 +1789,90 @@ export default function App() {
       )}
 
       {/* --- DIRECT EXAM JOIN LANDING (Guests & Students) --- */}
-      {activeTab === 'exam_landing' && (
-        <ExamJoinLanding
-          exam={directJoinExam}
-          examCode={directJoinCode}
-          entryKind={directJoinEntryKind}
-          status={directJoinStatus}
-          statusMessage={directJoinMessage}
-          currentUser={userProfile}
-          onStartExam={(ex, name, cls) => {
-            handleStartExam(ex, name, cls, directJoinOwnerId);
-          }}
-          onPasswordVerified={(unlockedExam) => {
-            setDirectJoinExam(unlockedExam);
-            setDirectJoinStatus('found');
-            setDirectJoinMessage(undefined);
-          }}
-          onRequestLoginForProtectedExam={() => {
-            const entry = extractExamEntryFromLocation(window.location);
-            if (entry && entry.kind !== 'invalidPublicUrl') {
-              setPendingExamEntryAfterAuth(entry);
-            } else if (directJoinCode) {
-              setPendingExamEntryAfterAuth({
-                value: directJoinCode,
-                kind: directJoinEntryKind,
-              });
-            }
-            setGuestExamMode(false);
-            setActiveTab('dashboard');
-          }}
-          onRetryLookup={() => void resolveDirectExamByCode(directJoinCode, directJoinEntryKind)}
-          onBackToHome={() => {
-            if (isAuthenticatedSession && userProfile) {
-              resetToRoleHome();
-            } else {
-              handleExitGuestModeToAuth();
-            }
-          }}
-        />
-      )}
-
-      {/* --- SHARED EXAM TAKING & RESULT VIEWS --- */}
-      {activeTab === 'take_exam' &&
-        (activeExamForTaking ? (
-          <ExamTaker
-            exam={activeExamForTaking}
-            studentName={activeStudentName || userProfile?.name || 'Thí sinh'}
-            studentClass={activeStudentClass || userProfile?.className || 'Tự do'}
-            onFinishExam={handleFinishExam}
-            onExitWithoutSave={() => {
+      {activeTab === 'exam_landing' && (() => {
+        const isTeacherOrAdmin = isTeacherOrAdminRole(userProfile?.role);
+        const directAttemptSummary =
+          directJoinExam && !isTeacherOrAdmin
+            ? getStudentExamAttemptSummary(directJoinExam, submissions, activeUid || undefined)
+            : null;
+        return (
+          <ExamJoinLanding
+            exam={directJoinExam}
+            examCode={directJoinCode}
+            entryKind={directJoinEntryKind}
+            status={directJoinStatus}
+            statusMessage={directJoinMessage}
+            currentUser={userProfile}
+            attemptSummary={directAttemptSummary}
+            isTeacherOrAdmin={isTeacherOrAdmin}
+            onStartExam={(ex, name, cls) => {
+              handleStartExam(ex, name, cls, directJoinOwnerId);
+            }}
+            onViewLatestSubmission={(sub) => {
+              handleReviewSubmission(sub);
+            }}
+            onPasswordVerified={(unlockedExam) => {
+              setDirectJoinExam(unlockedExam);
+              setDirectJoinStatus('found');
+              setDirectJoinMessage(undefined);
+            }}
+            onRequestLoginForProtectedExam={() => {
+              const entry = extractExamEntryFromLocation(window.location);
+              if (entry && entry.kind !== 'invalidPublicUrl') {
+                setPendingExamEntryAfterAuth(entry);
+              } else if (directJoinCode) {
+                setPendingExamEntryAfterAuth({
+                  value: directJoinCode,
+                  kind: directJoinEntryKind,
+                });
+              }
+              setGuestExamMode(false);
+              setActiveTab('dashboard');
+            }}
+            onRetryLookup={() => void resolveDirectExamByCode(directJoinCode, directJoinEntryKind)}
+            onBackToHome={() => {
               if (isAuthenticatedSession && userProfile) {
-                clearExamUrlParam();
-                setGuestExamMode(false);
-                setActiveTab(
-                  isTeacherOrAdminRole(userProfile.role)
-                    ? 'exam_manager'
-                    : 'student_home',
-                  { skipGuard: true }
-                );
+                resetToRoleHome();
               } else {
                 handleExitGuestModeToAuth();
               }
             }}
           />
-        ) : (
+        );
+      })()}
+
+      {/* --- SHARED EXAM TAKING & RESULT VIEWS --- */}
+      {activeTab === 'take_exam' &&
+        (activeExamForTaking ? (() => {
+          const isTeacherOrAdmin = isTeacherOrAdminRole(userProfile?.role);
+          const takingAttemptSummary = !isTeacherOrAdmin
+            ? getStudentExamAttemptSummary(activeExamForTaking, submissions, activeUid || undefined)
+            : null;
+          return (
+            <ExamTaker
+              exam={activeExamForTaking}
+              studentName={activeStudentName || userProfile?.name || 'Thí sinh'}
+              studentClass={activeStudentClass || userProfile?.className || 'Tự do'}
+              attemptNumber={takingAttemptSummary?.nextAttemptNumber ?? 1}
+              maxAttempts={normalizeMaxAttempts(activeExamForTaking.maxAttempts)}
+              onFinishExam={handleFinishExam}
+              onExitWithoutSave={() => {
+                if (isAuthenticatedSession && userProfile) {
+                  clearExamUrlParam();
+                  setGuestExamMode(false);
+                  setActiveTab(
+                    isTeacherOrAdminRole(userProfile.role)
+                      ? 'exam_manager'
+                      : 'student_home',
+                    { skipGuard: true }
+                  );
+                } else {
+                  handleExitGuestModeToAuth();
+                }
+              }}
+            />
+          );
+        })() : (
           <div className="max-w-xl mx-auto py-12 px-4 text-center bg-white border border-slate-200 rounded-3xl shadow-lg space-y-4">
             <h2 className="text-lg font-extrabold text-slate-900">Không tìm thấy phiên làm bài</h2>
             <p className="text-xs text-slate-600">Vui lòng chọn hoặc nhập mã bài thi để bắt đầu lại.</p>
@@ -1799,31 +1887,84 @@ export default function App() {
         ))}
 
       {activeTab === 'review_submission' &&
-        (reviewSubmission ? (
-          <ExamResultView
-            submission={reviewSubmission}
-            exam={reviewExamOverride}
-            answerReviewCheck={reviewAnswerCheck}
-            submitSyncError={submitSyncError}
-            isRetryingSubmit={isRetryingSubmit}
-            onRetrySubmit={pendingCloudSubmitPayload ? () => void handleRetryCloudSubmission() : undefined}
-            isTeacherPreview={reviewIsTeacherPreview}
-            onUnlockAnswers={(hydrated) => setReviewExamOverride(hydrated)}
-            onBackToHome={() => {
-              if (isAuthenticatedSession && userProfile) {
-                clearExamUrlParam();
-                setGuestExamMode(false);
-                setActiveTab(
-                  isTeacherOrAdminRole(userProfile.role)
-                    ? 'exam_manager'
-                    : 'student_home'
-                );
-              } else {
-                handleExitGuestModeToAuth();
-              }
-            }}
-          />
-        ) : (
+        (reviewSubmission ? (() => {
+          const isTeacherOrAdmin = isTeacherOrAdminRole(userProfile?.role);
+          const resolvedReviewExam =
+            reviewExamOverride ||
+            (directJoinExam && doesSubmissionMatchExam(reviewSubmission, directJoinExam, { ignoreOwnerMismatch: true })
+              ? directJoinExam
+              : undefined) ||
+            assignedExams.find((a) =>
+              doesSubmissionMatchExam(reviewSubmission, a.exam, { ignoreOwnerMismatch: true })
+            )?.exam ||
+            exams.find((e) =>
+              doesSubmissionMatchExam(reviewSubmission, e, { ignoreOwnerMismatch: true })
+            );
+          const subsForCount =
+            !submitSyncError &&
+            reviewSubmission.status !== 'in_progress' &&
+            !submissions.some((s) => s.id === reviewSubmission.id)
+              ? [reviewSubmission, ...submissions]
+              : submissions;
+          const reviewAttemptSummary =
+            !reviewIsTeacherPreview && !isTeacherOrAdmin && resolvedReviewExam
+              ? getStudentExamAttemptSummary(
+                  resolvedReviewExam,
+                  subsForCount,
+                  activeUid || reviewSubmission.studentId || undefined
+                )
+              : null;
+          const handleRetakeReviewedExam =
+            resolvedReviewExam && reviewAttemptSummary?.canAttempt
+              ? () => {
+                  const hasReadyQuestions =
+                    Array.isArray(resolvedReviewExam.questions) &&
+                    resolvedReviewExam.questions.length > 0;
+                  if (hasReadyQuestions && !resolvedReviewExam.requiresPassword) {
+                    handleStartExam(
+                      resolvedReviewExam,
+                      reviewSubmission.studentName || userProfile?.name || 'Thí sinh',
+                      reviewSubmission.studentClass || userProfile?.className || 'Tự do',
+                      resolvedReviewExam.ownerId || reviewSubmission.ownerId
+                    );
+                  } else if (resolvedReviewExam.code || reviewSubmission.examCode) {
+                    const codeToOpen = resolvedReviewExam.code || reviewSubmission.examCode;
+                    void resolveDirectExamByCode(
+                      codeToOpen,
+                      isValidPublicExamCode(codeToOpen) ? 'publicCode' : 'examCode'
+                    );
+                  }
+                }
+              : undefined;
+
+          return (
+            <ExamResultView
+              submission={reviewSubmission}
+              exam={reviewExamOverride}
+              answerReviewCheck={reviewAnswerCheck}
+              attemptSummary={reviewAttemptSummary}
+              submitSyncError={submitSyncError}
+              isRetryingSubmit={isRetryingSubmit}
+              onRetrySubmit={pendingCloudSubmitPayload ? () => void handleRetryCloudSubmission() : undefined}
+              onRetakeExam={handleRetakeReviewedExam}
+              isTeacherPreview={reviewIsTeacherPreview}
+              onUnlockAnswers={(hydrated) => setReviewExamOverride(hydrated)}
+              onBackToHome={() => {
+                if (isAuthenticatedSession && userProfile) {
+                  clearExamUrlParam();
+                  setGuestExamMode(false);
+                  setActiveTab(
+                    isTeacherOrAdminRole(userProfile.role)
+                      ? 'exam_manager'
+                      : 'student_home'
+                  );
+                } else {
+                  handleExitGuestModeToAuth();
+                }
+              }}
+            />
+          );
+        })() : (
           <div className="max-w-xl mx-auto py-12 px-4 text-center bg-white border border-slate-200 rounded-3xl shadow-lg space-y-4">
             <h2 className="text-lg font-extrabold text-slate-900">Chưa có dữ liệu bài làm để xem lại</h2>
             <button

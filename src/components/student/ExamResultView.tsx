@@ -15,6 +15,7 @@ import {
   Lock,
   Eye,
   RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { ChemRenderer } from '../../utils/chemRenderer';
 import {
@@ -22,14 +23,17 @@ import {
   requestAnswerReviewOnServer,
 } from '../../services/examSecurityApi';
 import { rehydrateExamWithAnswerKeys } from '../../services/firebase';
+import { StudentExamAttemptSummary } from '../../utils/examAttempts';
 
 interface ExamResultViewProps {
   submission: StudentSubmission;
   exam?: Exam;
   answerReviewCheck?: ExamAnswerReviewCheck | null;
+  attemptSummary?: StudentExamAttemptSummary | null;
   submitSyncError?: string | null;
   isRetryingSubmit?: boolean;
   onRetrySubmit?: () => void;
+  onRetakeExam?: () => void;
   isTeacherPreview?: boolean;
   onUnlockAnswers?: (hydratedExam: Exam) => void;
   onBackToHome: () => void;
@@ -85,9 +89,11 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
   submission,
   exam,
   answerReviewCheck,
+  attemptSummary,
   submitSyncError,
   isRetryingSubmit = false,
   onRetrySubmit,
+  onRetakeExam,
   isTeacherPreview = false,
   onUnlockAnswers,
   onBackToHome,
@@ -254,6 +260,15 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
           <p className="text-xs sm:text-sm text-slate-600 mt-1">
             Lớp: {submission.studentClass} • {submission.examTitle}
           </p>
+          {!isTeacherPreview && attemptSummary && (
+            <p className="text-xs font-semibold text-slate-700 mt-1.5 tabular-nums">
+              {attemptSummary.isUnlimited
+                ? `Đã hoàn thành ${attemptSummary.usedAttempts} lượt • Đề thi không giới hạn số lần làm lại`
+                : attemptSummary.canAttempt
+                ? `Lượt làm bài: ${attemptSummary.usedAttempts}/${attemptSummary.maxAttempts} • Còn lại ${attemptSummary.remainingAttempts} lượt`
+                : `Lượt làm bài: Đã hoàn thành đủ ${attemptSummary.usedAttempts}/${attemptSummary.maxAttempts} lượt cho phép`}
+            </p>
+          )}
         </div>
 
         {/* Big Score Display */}
@@ -603,13 +618,28 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
         </div>
       )}
 
-      {/* Back Button */}
-      <div className="text-center pt-4">
+      {/* Bottom Actions */}
+      <div className="flex flex-wrap items-center justify-center gap-3 pt-4">
+        {!isTeacherPreview && attemptSummary?.canAttempt && onRetakeExam && (
+          <button
+            type="button"
+            onClick={onRetakeExam}
+            className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-md shadow-emerald-500/20 inline-flex items-center gap-2 transition-colors"
+          >
+            <RotateCcw className="w-4 h-4" />
+            <span>
+              {attemptSummary.isUnlimited
+                ? `Làm lại bài thi (Lượt ${attemptSummary.nextAttemptNumber})`
+                : `Làm lại bài thi (còn ${attemptSummary.remainingAttempts} lượt)`}
+            </span>
+          </button>
+        )}
         <button
+          type="button"
           onClick={onBackToHome}
           className="px-6 py-3 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-md shadow-blue-500/20"
         >
-          Hoàn tất xem bài thi & Trở về trang chính
+          Hoàn tất xem bài thi &amp; Trở về trang chính
         </button>
       </div>
 

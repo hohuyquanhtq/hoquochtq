@@ -529,7 +529,10 @@ async function resolveAuthoritativeExamSecret(
     isPublished: Boolean(publicExam?.isPublished ?? examKeys?.isPublished ?? examStatus?.isPublished ?? false),
     openAt: (publicExam?.openAt as string | undefined) || (examStatus?.openAt as string | undefined) || null,
     closeAt: (publicExam?.closeAt as string | undefined) || (examStatus?.closeAt as string | undefined) || null,
-    maxAttempts: Number(publicExam?.maxAttempts ?? 1),
+    maxAttempts: normalizeServerMaxAttempts(
+      publicExam?.maxAttempts ?? examStatus?.maxAttempts,
+      1
+    ),
     rules: (publicExam?.rules as ExamRuleScore) || {
       part1ScorePerQuestion: 0.25,
       part2GradingModel: 'standard_moet',
@@ -544,6 +547,15 @@ async function resolveAuthoritativeExamSecret(
     answerMap: (examKeys?.answerMap as Record<string, ServerAnswerKeyEntry>) || {},
     updatedAt: String(publicExam?.updatedAt || examKeys?.updatedAt || new Date().toISOString()),
   };
+}
+
+function normalizeServerMaxAttempts(raw: unknown, fallback = 1): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+    return fallback;
+  }
+  const floored = Math.floor(raw);
+  if (floored === 0) return 0;
+  return Math.min(1000, Math.max(1, floored));
 }
 
 function isGrantValidForSecret(
@@ -969,8 +981,8 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
           : existingSecret?.showSolutionsAfterSubmit ?? Boolean(existingMaster?.showSolutionsAfterSubmit ?? true);
       const maxAttempts =
         typeof body.maxAttempts === 'number'
-          ? Math.max(0, Math.min(1000, body.maxAttempts))
-          : existingSecret?.maxAttempts ?? Number(existingMaster?.maxAttempts ?? 1);
+          ? normalizeServerMaxAttempts(body.maxAttempts, 1)
+          : normalizeServerMaxAttempts(existingSecret?.maxAttempts ?? existingMaster?.maxAttempts, 1);
 
       const secretRecord: ExamSecretRecord = {
         examCode,
@@ -1043,6 +1055,7 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
               showScoreAfterSubmit,
               showSolutionsAfterSubmit,
               isPublished,
+              maxAttempts,
               updatedAt: nowIso,
             },
           });
@@ -1066,6 +1079,7 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
           allowAnswerReview,
           answerReviewMinScore,
           answerReviewEnabledAt,
+          maxAttempts,
         },
       };
     } catch (err) {
@@ -1258,6 +1272,7 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
         allowAnswerReview: secret.allowAnswerReview,
         answerReviewMinScore: secret.answerReviewMinScore,
         answerReviewEnabledAt: secret.answerReviewEnabledAt,
+        maxAttempts: normalizeServerMaxAttempts(secret.maxAttempts, 1),
         showAnswersAfterSubmit: false,
       };
 
@@ -1384,6 +1399,7 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
             allowAnswerReview: secret.allowAnswerReview,
             answerReviewMinScore: secret.answerReviewMinScore,
             answerReviewEnabledAt: secret.answerReviewEnabledAt,
+            maxAttempts: normalizeServerMaxAttempts(secret.maxAttempts, 1),
             showAnswersAfterSubmit: false,
           },
         },
@@ -1539,12 +1555,26 @@ export function createExamApiHandlers(store: ExamSecurityStore = createFirestore
         };
       }
 
-      if (!isOwnerOrAdmin && secret.maxAttempts > 0 && existingSubs.length >= secret.maxAttempts) {
+      const effectiveMaxAttempts = normalizeServerMaxAttempts(secret.maxAttempts, 1);
+      const finalizedAttemptKeys = new Set<string>();
+      for (const s of existingSubs) {
+        if (s.status === 'in_progress') continue;
+        const attemptKey =
+          (typeof s.attemptId === 'string' && s.attemptId.trim()) ||
+          (typeof s.id === 'string' && s.id.trim()) ||
+          `${s.submittedAt || ''}_${finalizedAttemptKeys.size}`;
+        finalizedAttemptKeys.add(attemptKey);
+      }
+      const usedAttempts = finalizedAttemptKeys.size;
+
+      if (!isOwnerOrAdmin && effectiveMaxAttempts > 0 && usedAttempts >= effectiveMaxAttempts) {
         return {
           status: 403,
           body: {
-            error: `Bạn đã dùng hết ${secret.maxAttempts} lượt làm bài cho phép của đề thi này.`,
+            error: `Bạn đã dùng hết ${usedAttempts}/${effectiveMaxAttempts} lượt làm bài cho phép của đề thi này.`,
             code: 'MAX_ATTEMPTS_EXCEEDED',
+            maxAttempts: effectiveMaxAttempts,
+            usedAttempts,
           },
         };
       }

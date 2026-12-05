@@ -20,7 +20,9 @@ import {
 } from '../../services/examSecurityApi';
 import { StorageService } from '../../services/storage';
 import { getUnifiedExamCode, normalizeExamCode } from '../../utils/urlHelper';
+import { normalizeMaxAttempts } from '../../utils/examAttempts';
 import { useModalBack } from '../../hooks/useNavigationHistory';
+import { MaxAttemptsControl } from './MaxAttemptsControl';
 
 interface ExamSecurityModalProps {
   isOpen: boolean;
@@ -57,6 +59,7 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
   const [answerReviewEnabledAtLocal, setAnswerReviewEnabledAtLocal] = useState('');
   const [showScoreAfterSubmit, setShowScoreAfterSubmit] = useState(true);
   const [showSolutionsAfterSubmit, setShowSolutionsAfterSubmit] = useState(true);
+  const [maxAttempts, setMaxAttempts] = useState<number>(1);
 
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -79,6 +82,7 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
     setAnswerReviewEnabledAtLocal(toDatetimeLocalValue(effective.answerReviewEnabledAt));
     setShowScoreAfterSubmit(exam.showScoreAfterSubmit !== false);
     setShowSolutionsAfterSubmit(exam.showSolutionsAfterSubmit !== false);
+    setMaxAttempts(normalizeMaxAttempts(exam.maxAttempts));
 
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -152,6 +156,8 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
       const ownerId = exam.ownerId || auth.currentUser?.uid || '';
       let passwordUpdatedAt = exam.passwordUpdatedAt ?? null;
 
+      const normalizedMaxAttempts = normalizeMaxAttempts(maxAttempts);
+
       if (auth.currentUser) {
         const serverRes = await configureExamSecurityOnServer({
           examCode: cleanCode,
@@ -167,7 +173,7 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
           isPublished,
           openAt: exam.openAt ?? null,
           closeAt: exam.closeAt ?? null,
-          maxAttempts: exam.maxAttempts,
+          maxAttempts: normalizedMaxAttempts,
           rules: exam.rules,
           questions: (exam.questions || []).map((q) => ({
             id: q.id,
@@ -204,6 +210,7 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
         showScoreAfterSubmit,
         showAnswersAfterSubmit: allowAnswerReview,
         showSolutionsAfterSubmit,
+        maxAttempts: normalizedMaxAttempts,
         updatedAt: new Date().toISOString(),
       };
 
@@ -433,6 +440,14 @@ export const ExamSecurityModal: React.FC<ExamSecurityModalProps> = ({
                 </p>
               </div>
             )}
+          </div>
+
+          {/* Section 1.5: Attempt Limit Configuration */}
+          <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50/50">
+            <MaxAttemptsControl
+              value={maxAttempts}
+              onChange={setMaxAttempts}
+            />
           </div>
 
           {/* Section 2: Floor-Score Gated Answer Review */}

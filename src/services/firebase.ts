@@ -30,6 +30,7 @@ import {
   normalizeExamCodeCompact,
   normalizePublicExamCode,
 } from '../utils/urlHelper';
+import { normalizeMaxAttempts } from '../utils/examAttempts';
 import { normalizeFolderId } from '../utils/folderTree';
 
 function cleanEnvStr(val: unknown): string {
@@ -1068,7 +1069,7 @@ export async function fetchPublicExamFromFirestore(rawCode: string): Promise<Clo
         isPublished: !!statusData.isPublished,
         openAt: statusData.openAt,
         closeAt: statusData.closeAt,
-        maxAttempts: statusData.maxAttempts ?? 1,
+        maxAttempts: normalizeMaxAttempts(statusData.maxAttempts),
         showScoreAfterSubmit:
           typeof statusData.showScoreAfterSubmit === 'boolean' ? statusData.showScoreAfterSubmit : true,
         showAnswersAfterSubmit:
@@ -1165,7 +1166,10 @@ export async function fetchPublicExamFromFirestore(rawCode: string): Promise<Clo
       const pubData = publicSnap.data() as Exam & { ownerId?: string };
       return {
         status: 'found',
-        exam: sanitizeExamForStudent(pubData),
+        exam: sanitizeExamForStudent({
+          ...pubData,
+          maxAttempts: normalizeMaxAttempts(pubData.maxAttempts ?? statusData.maxAttempts),
+        }),
         ownerId: pubData.ownerId || statusData.ownerId,
       };
     } catch (error) {
@@ -1389,5 +1393,24 @@ export async function fetchSubmissionSnapshotFromFirestore(
   } catch (error) {
     console.warn('Could not fetch submissionSnapshot from Firestore:', error);
     return null;
+  }
+}
+
+export async function fetchStudentSubmissionsFromFirestore(
+  studentUid: string
+): Promise<StudentSubmission[]> {
+  if (firebaseInitError || !studentUid) return [];
+  try {
+    const q = query(collection(db, 'submissions'), where('studentId', '==', studentUid));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as StudentSubmission;
+        return { ...data, id: data.id || d.id };
+      })
+      .sort((a, b) => Date.parse(b.submittedAt || '') - Date.parse(a.submittedAt || ''));
+  } catch (error) {
+    console.warn('Could not fetch student submissions from Firestore:', error);
+    return [];
   }
 }

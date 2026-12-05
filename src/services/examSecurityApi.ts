@@ -345,6 +345,8 @@ export async function submitAndGradeExamOnServer(params: {
   answerReviewCheck?: ExamAnswerReviewCheck;
   error?: string;
   code?: string;
+  maxAttempts?: number;
+  usedAttempts?: number;
 }> {
   const headers = await getIdTokenHeader();
   const cleanCode = normalizeExamCode(params.examCode);
@@ -370,6 +372,8 @@ export async function submitAndGradeExamOnServer(params: {
       answerReviewCheck?: ExamAnswerReviewCheck;
       error?: string;
       code?: string;
+      maxAttempts?: number;
+      usedAttempts?: number;
     };
     if (!res.ok || !typedData.ok || !typedData.submission) {
       if (res.status === 404 || res.status === 405 || isHtml) {
@@ -383,6 +387,8 @@ export async function submitAndGradeExamOnServer(params: {
         ok: false,
         error: typedData.error || `Không thể nộp và chấm điểm bài thi (${res.status}).`,
         code: typedData.code,
+        maxAttempts: typedData.maxAttempts,
+        usedAttempts: typedData.usedAttempts,
       };
     }
     return {

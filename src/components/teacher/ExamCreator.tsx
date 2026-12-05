@@ -41,6 +41,8 @@ import {
   cloneQuestionsForExam,
   shuffleQuestionsList,
 } from './QuestionBankPickerModal';
+import { MaxAttemptsControl } from './MaxAttemptsControl';
+import { normalizeMaxAttempts } from '../../utils/examAttempts';
 import {
   generateExamCode6,
   generateFallbackExamCode6,
@@ -400,7 +402,7 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
       shuffleQuestions,
       shuffleOptions,
       isPublished: true,
-      maxAttempts,
+      maxAttempts: normalizeMaxAttempts(maxAttempts),
       showScoreAfterSubmit,
       showAnswersAfterSubmit: allowAnswerReview,
       showSolutionsAfterSubmit,
@@ -531,7 +533,7 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
         showScoreAfterSubmit,
         showSolutionsAfterSubmit,
         isPublished: true,
-        maxAttempts,
+        maxAttempts: normalizeMaxAttempts(maxAttempts),
         rules: unifiedExamBase.rules,
         questions: questions.map((q) => ({
           id: q.id,
@@ -766,6 +768,14 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
               <p className="text-[11px] text-teal-700 font-medium mt-1 truncate">
                 Vị trí lưu: {getFolderPathLabel(selectedFolderId || null, folders)}
               </p>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <MaxAttemptsControl
+                value={maxAttempts}
+                onChange={setMaxAttempts}
+                compact
+              />
             </div>
           </div>
 

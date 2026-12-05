@@ -62,6 +62,7 @@ import {
   normalizePublicExamCode,
 } from '../../utils/urlHelper';
 import { doesSubmissionMatchExam } from '../../utils/submissionMatcher';
+import { formatMaxAttemptsLabel } from '../../utils/examAttempts';
 import { syncExamToFirestore } from '../../services/firebase';
 import {
   requestExamCityShare,
@@ -858,9 +859,10 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
                   >
                     <ShieldCheck className="w-4 h-4 text-amber-500 shrink-0" />
                     <div className="min-w-0 flex-1">
-                      <div className="font-semibold text-slate-800">Cài bảo mật</div>
+                      <div className="font-semibold text-slate-800">Cài đặt &amp; Bảo mật</div>
                       <div className="text-[11px] text-slate-500 truncate">
-                        {exam.requiresPassword ? 'Đang bật mật khẩu' : 'Chưa đặt mật khẩu'} ·{' '}
+                        {formatMaxAttemptsLabel(exam.maxAttempts)} ·{' '}
+                        {exam.requiresPassword ? 'Có mật khẩu' : 'Không mật khẩu'} ·{' '}
                         {policy.allowAnswerReview
                           ? `Đáp án ≥ ${policy.answerReviewMinScore.toFixed(1)}đ`
                           : 'Ẩn đáp án'}
@@ -1006,6 +1008,12 @@ export const ExamFolderExplorer: React.FC<ExamFolderExplorerProps> = ({
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
               <HelpCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span>{exam.questions.length} câu hỏi</span>
+            </span>
+            <span aria-hidden="true" className="text-slate-300">
+              ·
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-medium text-teal-700" title="Số lần học sinh được phép làm bài">
+              <span>{formatMaxAttemptsLabel(exam.maxAttempts)}</span>
             </span>
             <span aria-hidden="true" className="text-slate-300">
               ·

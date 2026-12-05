@@ -21,11 +21,14 @@ import {
   SHORT_PART_BADGES,
 } from '../../utils/examSectionGrouping';
 import { ExamQuestionNavigator } from './ExamQuestionNavigator';
+import { normalizeMaxAttempts } from '../../utils/examAttempts';
 
 interface ExamTakerProps {
   exam: Exam;
   studentName: string;
   studentClass: string;
+  attemptNumber?: number;
+  maxAttempts?: number;
   onFinishExam: (submission: StudentSubmission) => void;
   onExitWithoutSave: () => void;
 }
@@ -73,14 +76,19 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   exam,
   studentName,
   studentClass,
+  attemptNumber,
+  maxAttempts,
   onFinishExam,
   onExitWithoutSave,
 }) => {
   const safeQuestions = Array.isArray(exam?.questions) ? exam.questions : [];
+  const effectiveMaxAttempts = normalizeMaxAttempts(maxAttempts ?? exam?.maxAttempts);
+  const currentAttemptNumber =
+    typeof attemptNumber === 'number' && attemptNumber >= 1 ? Math.floor(attemptNumber) : 1;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Local storage auto-save key
-  const storageKey = `chemtest_progress_${exam?.id || 'unknown'}_${(studentName || 'student').replace(/\s+/g, '_')}`;
+  // Local storage auto-save key (scoped per attempt so retakes generate a fresh attemptId)
+  const storageKey = `chemtest_progress_${exam?.id || 'unknown'}_${(studentName || 'student').replace(/\s+/g, '_')}_a${currentAttemptNumber}`;
 
   const [fontScale, setFontScale] = useState<FontScale>(() => {
     try {
@@ -482,6 +490,12 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
               <span aria-hidden="true" className="text-slate-300">·</span>
               <span className="font-mono tabular-nums text-slate-700 shrink-0">
                 Mã đề {exam.code}
+              </span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="font-semibold text-slate-700 shrink-0 tabular-nums">
+                {effectiveMaxAttempts === 0
+                  ? `Lượt ${currentAttemptNumber} (Không giới hạn)`
+                  : `Lượt ${currentAttemptNumber}/${effectiveMaxAttempts}`}
               </span>
             </div>
           </div>
