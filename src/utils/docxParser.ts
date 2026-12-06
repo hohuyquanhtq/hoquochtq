@@ -945,10 +945,11 @@ export function parseExamContent(
   for (let idx = headerMeta.bodyStartIndex; idx < lines.length; idx++) {
     const line = lines[idx];
 
-    // Stop at end-of-exam markers ("Hết", "ĐÁP ÁN", "HƯỚNG DẪN GIẢI CHI TIẾT")
+    // Stop at end-of-exam markers ("Hết", "ĐÁP ÁN", "ĐÁP ÁN VÀ HƯỚNG DẪN GIẢI", "HƯỚNG DẪN GIẢI CHI TIẾT")
     if (
       /^[\-–—*_\s|]*HẾT[\-–—*_\s|]*$/i.test(line) ||
-      /^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*[:\-–—])?$/i.test(line) ||
+      /^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*(?:VÀ|&)\s*(?:HƯỚNG\s*DẪN\s*GIẢI|LỜI\s*GIẢI|THANG\s*ĐIỂM).*)?(?:\s*[:\-–—])?\s*$/i.test(line) ||
+      /^HƯỚNG\s*DẪN\s*CHẤM(?:\s*[:\-–—].*)?$/i.test(line) ||
       isDetailedSolutionsHeader(line)
     ) {
       flushActiveBlock();

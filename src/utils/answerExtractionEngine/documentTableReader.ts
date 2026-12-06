@@ -5,7 +5,7 @@
 
 import mammoth from 'mammoth';
 import { RawDocumentTable } from './types';
-import { isDetailedSolutionsHeader } from '../detailedSolutionParser';
+import { findDetailedSolutionsStartIndex } from '../detailedSolutionParser';
 import { parseDocxWithEquations } from '../docxEquationParser';
 
 /**
@@ -525,7 +525,6 @@ export function isolateAnswerBlock(text: string): {
 
   let endOfExamIndex = -1;
   let answerHeaderIndex = -1;
-  let solutionsHeaderIndex = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -535,18 +534,20 @@ export function isolateAnswerBlock(text: string): {
       endOfExamIndex = i;
     }
 
-    // Marker 2: "ĐÁP ÁN", "BẢNG ĐÁP ÁN", "HƯỚNG DẪN CHẤM"
-    if (/^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*[:\-–—])?$/i.test(line) || /^BẢNG\s+ĐÁP\s*ÁN\b/i.test(line)) {
+    // Marker 2: "ĐÁP ÁN", "BẢNG ĐÁP ÁN", "HƯỚNG DẪN CHẤM", or "ĐÁP ÁN VÀ HƯỚNG DẪN GIẢI"
+    if (
+      /^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*(?:VÀ|&)\s*(?:HƯỚNG\s*DẪN\s*GIẢI|LỜI\s*GIẢI|THANG\s*ĐIỂM).*)?(?:\s*[:\-–—])?\s*$/i.test(line) ||
+      /^(?:BẢNG\s+ĐÁP\s*ÁN|HƯỚNG\s*DẪN\s*CHẤM)\b/i.test(line)
+    ) {
       if (answerHeaderIndex === -1 && i >= 1) {
         answerHeaderIndex = i;
       }
     }
-
-    // Marker 3: "HƯỚNG DẪN GIẢI CHI TIẾT" / "LỜI GIẢI CHI TIẾT"
-    if (solutionsHeaderIndex === -1 && isDetailedSolutionsHeader(line) && i >= 1) {
-      solutionsHeaderIndex = i;
-    }
   }
+
+  // Marker 3: Explicit "HƯỚNG DẪN GIẢI CHI TIẾT" OR implicit post-exam Mẫu 2 sectioned solutions
+  const solBoundary = findDetailedSolutionsStartIndex(lines, 'auto');
+  const solutionsHeaderIndex = solBoundary.startLineIndex;
 
   const startIdx = endOfExamIndex !== -1 
     ? endOfExamIndex 

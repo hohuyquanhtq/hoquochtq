@@ -12,7 +12,7 @@ import {
 } from './sectionDetector';
 import {
   DetailedSolutionEntry,
-  isDetailedSolutionsHeader,
+  findDetailedSolutionsStartIndex,
   isNoteLine,
   parseDetailedSolutionsBlock,
 } from './detailedSolutionParser';
@@ -179,21 +179,21 @@ export function extractComprehensiveAnswerKeys(
     .map(l => cleanTableLine(l))
     .filter(l => Boolean(l) && !/^[\-:|\s]+$/.test(l));
 
-  // Locate Answer Key section
+  // Locate Answer Key section and Detailed Solutions boundary (both explicit header and implicit post-exam Mẫu 2)
   let answerKeyStartIndex = -1;
-  let detailedSolutionsStartIndex = -1;
+  const solBoundary = findDetailedSolutionsStartIndex(rawLines, 'auto');
+  const detailedSolutionsStartIndex = solBoundary.startLineIndex;
 
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
-    // Standalone header: "ĐÁP ÁN", "ĐÁP ÁN:", "BẢNG ĐÁP ÁN", "HƯỚNG DẪN CHẤM"
-    const isStandaloneAnswerHeader = /^(?:[\-–—*_\s]*)(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*[:\-–—])?\s*$/i.test(line) ||
+    // Standalone header: "ĐÁP ÁN", "ĐÁP ÁN:", "BẢNG ĐÁP ÁN", "HƯỚNG DẪN CHẤM", "ĐÁP ÁN VÀ HƯỚNG DẪN GIẢI"
+    const isStandaloneAnswerHeader =
+      /^(?:[\-–—*_\s]*)(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*(?:VÀ|&)\s*(?:HƯỚNG\s*DẪN\s*GIẢI|LỜI\s*GIẢI|THANG\s*ĐIỂM).*)?(?:\s*[:\-–—])?\s*$/i.test(line) ||
       /^(?:BẢNG\s+ĐÁP\s*ÁN|HƯỚNG\s*DẪN\s*CHẤM)\b/i.test(line);
 
     if (isStandaloneAnswerHeader && answerKeyStartIndex === -1 && i > 3) {
       answerKeyStartIndex = i;
-    }
-    if (isDetailedSolutionsHeader(line) && detailedSolutionsStartIndex === -1 && i > 1) {
-      detailedSolutionsStartIndex = i;
+      break;
     }
   }
 
