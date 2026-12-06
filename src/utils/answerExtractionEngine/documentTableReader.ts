@@ -5,6 +5,7 @@
 
 import mammoth from 'mammoth';
 import { RawDocumentTable } from './types';
+import { isDetailedSolutionsHeader } from '../detailedSolutionParser';
 import { parseDocxWithEquations } from '../docxEquationParser';
 
 /**
@@ -541,8 +542,8 @@ export function isolateAnswerBlock(text: string): {
       }
     }
 
-    // Marker 3: "HƯỚNG DẪN GIẢI CHI TIẾT"
-    if (/HƯỚNG\s*DẪN\s*GIẢI\s*CHI\s*TIẾT/i.test(line) && i >= 1) {
+    // Marker 3: "HƯỚNG DẪN GIẢI CHI TIẾT" / "LỜI GIẢI CHI TIẾT"
+    if (solutionsHeaderIndex === -1 && isDetailedSolutionsHeader(line) && i >= 1) {
       solutionsHeaderIndex = i;
     }
   }
@@ -552,14 +553,26 @@ export function isolateAnswerBlock(text: string): {
     : (answerHeaderIndex !== -1 ? answerHeaderIndex : -1);
 
   if (startIdx !== -1) {
-    const endIdx = solutionsHeaderIndex !== -1 ? solutionsHeaderIndex : lines.length;
+    const endIdx =
+      solutionsHeaderIndex !== -1 && solutionsHeaderIndex > startIdx
+        ? solutionsHeaderIndex
+        : lines.length;
     const answerSectionText = lines.slice(startIdx, endIdx).join('\n');
-    const solutionsText = solutionsHeaderIndex !== -1 ? lines.slice(solutionsHeaderIndex).join('\n') : '';
+    const solutionsText =
+      solutionsHeaderIndex !== -1 ? lines.slice(solutionsHeaderIndex).join('\n') : '';
 
     return {
       answerSectionText,
       solutionsText,
       isExplicitAnswerBlock: true,
+    };
+  }
+
+  if (solutionsHeaderIndex !== -1) {
+    return {
+      answerSectionText: lines.slice(solutionsHeaderIndex).join('\n'),
+      solutionsText: lines.slice(solutionsHeaderIndex).join('\n'),
+      isExplicitAnswerBlock: false,
     };
   }
 

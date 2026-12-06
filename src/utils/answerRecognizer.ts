@@ -9,9 +9,13 @@ import type { RawDocumentTable } from './answerExtractionEngine/types';
 import {
   detectSectionHeader,
   isExamHeaderOrInstructionLine,
-  isExamMetadataLine,
-  isLessonOrExamTitleLine,
 } from './sectionDetector';
+import {
+  DetailedSolutionEntry,
+  isDetailedSolutionsHeader,
+  isNoteLine,
+  parseDetailedSolutionsBlock,
+} from './detailedSolutionParser';
 
 export interface SectionAnswersMatrix {
   part1: Map<
@@ -36,7 +40,8 @@ export interface SectionAnswersMatrix {
       validationIssues?: string[];
     }
   >;
-  explanations: Map<string, string>; // "part1_1" or "part3_2" -> explanation text
+  explanations: Map<string, string>; // "part1_single_choice_1" or "part3_short_answer_2" -> explanation text
+  detailedSolutions: DetailedSolutionEntry[];
   candidates: AnswerTableCandidate[];
   hasAmbiguousCandidates: boolean;
   extractedTables: { id: string; sourceType: string; surroundingHeader?: string; rows: string[][] }[];
@@ -76,6 +81,7 @@ export function extractComprehensiveAnswerKeys(
     part2: new Map(),
     part3: new Map(),
     explanations: new Map(),
+    detailedSolutions: [],
     candidates: [],
     hasAmbiguousCandidates: false,
     extractedTables: [],
@@ -186,40 +192,45 @@ export function extractComprehensiveAnswerKeys(
     if (isStandaloneAnswerHeader && answerKeyStartIndex === -1 && i > 3) {
       answerKeyStartIndex = i;
     }
-    if (/HƯỚNG\s*DẪN\s*GIẢI\s*CHI\s*TIẾT/i.test(line) && detailedSolutionsStartIndex === -1 && i > 3) {
+    if (isDetailedSolutionsHeader(line) && detailedSolutionsStartIndex === -1 && i > 1) {
       detailedSolutionsStartIndex = i;
     }
   }
 
   // If no standalone "ĐÁP ÁN" header was found, check if a repeated section header or table header appears in the second half of the document
   if (answerKeyStartIndex === -1) {
-    for (let i = 10; i < rawLines.length; i++) {
+    const searchLimit = detailedSolutionsStartIndex !== -1 ? detailedSolutionsStartIndex : rawLines.length;
+    for (let i = 10; i < searchLimit; i++) {
       const line = rawLines[i];
       if (detectSectionHeader(line) && i > rawLines.length * 0.3) {
         answerKeyStartIndex = i;
         break;
       }
-      if (/^Câu(?:\s*:)?\s+[\d\s]+$/i.test(line) && i + 1 < rawLines.length && /^(?:Đáp\s*án(?:\s*:)?|[a-d]\))/i.test(rawLines[i + 1])) {
+      if (/^Câu(?:\s*:)?\s+[\d\s]+$/i.test(line) && i + 1 < searchLimit && /^(?:Đáp\s*án(?:\s*:)?|[a-d]\))/i.test(rawLines[i + 1])) {
         answerKeyStartIndex = (i > 0 && /PHẦN|MỤC/i.test(rawLines[i - 1])) ? i - 1 : i;
         break;
       }
     }
   }
 
-  // PASS 1: Extract from Answer Key Section (if present)
+  // PASS 1: Extract from Answer Key Section (if present), strictly stopping before "HƯỚNG DẪN GIẢI CHI TIẾT"
   if (answerKeyStartIndex !== -1) {
-    const endIdx = detailedSolutionsStartIndex !== -1 ? detailedSolutionsStartIndex : rawLines.length;
+    const endIdx =
+      detailedSolutionsStartIndex !== -1 && detailedSolutionsStartIndex > answerKeyStartIndex
+        ? detailedSolutionsStartIndex
+        : rawLines.length;
     const answerSectionLines = rawLines.slice(answerKeyStartIndex, endIdx);
     parseAnswerKeySectionLines(answerSectionLines, matrix);
   } else {
-    // If no explicit "ĐÁP ÁN" header, scan the whole text for table chunks or inline keys
-    parseAnswerKeySectionLines(rawLines, matrix);
+    const endIdx = detailedSolutionsStartIndex !== -1 ? detailedSolutionsStartIndex : rawLines.length;
+    parseAnswerKeySectionLines(rawLines.slice(0, endIdx), matrix);
   }
 
   // PASS 2: Extract from Detailed Solutions Section ("HƯỚNG DẪN GIẢI CHI TIẾT")
-  if (detailedSolutionsStartIndex !== -1) {
-    const solutionLines = rawLines.slice(detailedSolutionsStartIndex);
-    parseDetailedSolutionsSection(solutionLines, matrix);
+  const parsedSolutions = parseDetailedSolutionsBlock(rawText);
+  if (parsedSolutions.foundHeader && parsedSolutions.entries.length > 0) {
+    matrix.detailedSolutions = parsedSolutions.entries;
+    populateMatrixFromDetailedSolutions(parsedSolutions.entries, matrix);
   }
 
   return matrix;
@@ -230,6 +241,7 @@ export function extractComprehensiveAnswerKeys(
  */
 function parseAnswerKeySectionLines(lines: string[], matrix: SectionAnswersMatrix) {
   let currentSection: 'part1' | 'part2' | 'part3' | null = null;
+  let inNoteBlock = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -238,15 +250,34 @@ function parseAnswerKeySectionLines(lines: string[], matrix: SectionAnswersMatri
     const detectedSec = detectSectionHeader(line);
     if (detectedSec === 'part3_short_answer') {
       currentSection = 'part3';
+      inNoteBlock = false;
       continue;
     }
     if (detectedSec === 'part2_true_false') {
       currentSection = 'part2';
+      inNoteBlock = false;
       continue;
     }
     if (detectedSec === 'part1_single_choice') {
       currentSection = 'part1';
+      inNoteBlock = false;
       continue;
+    }
+
+    // Skip "Ghi chú:" / "Lưu ý:" lines and their immediate bullet lines so notes never corrupt answer tables
+    if (isNoteLine(line)) {
+      inNoteBlock = true;
+      continue;
+    }
+    if (inNoteBlock) {
+      const looksLikeTableHeader = /^Câu(?:\s*:)?\s+[\d\s]+$/i.test(line);
+      if (looksLikeTableHeader) {
+        inNoteBlock = false;
+      } else if (/^[\-*•◦▪+]/.test(line) || /\b(?:điểm|làm\s+tròn|mỗi\s+câu|mỗi\s+ý|thang\s+điểm)\b/i.test(line)) {
+        continue;
+      } else {
+        inNoteBlock = false;
+      }
     }
 
     // Skip separator lines like |---|---| and general exam instruction lines
@@ -502,80 +533,72 @@ function parseAnswerKeySectionLines(lines: string[], matrix: SectionAnswersMatri
 }
 
 /**
- * Parses lines in "HƯỚNG DẪN GIẢI CHI TIẾT" block to extract full explanations
- * and final numeric/concluding values
+ * Populates matrix.explanations (and Part III fallback answers if missing from tables above)
+ * from the structured DetailedSolutionEntry[] extracted from "HƯỚNG DẪN GIẢI CHI TIẾT".
  */
-function parseDetailedSolutionsSection(lines: string[], matrix: SectionAnswersMatrix) {
-  let currentSection: 'part1' | 'part2' | 'part3' = 'part3'; // Default to part3 as solutions are most common for Part III
-  let currentQNum: number | null = null;
-  let currentExplanationLines: string[] = [];
+function populateMatrixFromDetailedSolutions(
+  entries: DetailedSolutionEntry[],
+  matrix: SectionAnswersMatrix
+) {
+  const part3SeqCounter = { count: 0 };
+  const hasAnySectionHint = entries.some(
+    (e) => e.explicitSection !== null || e.tagSection !== null
+  );
 
-  const finalizeExplanation = () => {
-    if (currentQNum !== null && currentExplanationLines.length > 0) {
-      const fullText = currentExplanationLines.join('\n').trim();
-      const expKey = `${currentSection === 'part1' ? 'part1_single_choice' : currentSection === 'part2' ? 'part2_true_false' : 'part3_short_answer'}_${currentQNum}`;
-      matrix.explanations.set(expKey, fullText);
+  for (const entry of entries) {
+    const resolvedType = entry.explicitSection || entry.tagSection;
 
-      // If Part III answer was not found from table, extract concluding value:
-      if (currentSection === 'part3' && !matrix.part3.has(currentQNum)) {
-        const concludingValue = extractFinalValueFromSolution(fullText);
+    if (resolvedType) {
+      const localNum =
+        entry.explicitSection !== null
+          ? entry.number
+          : entry.tagLocalNumber !== null && entry.tagLocalNumber >= 1
+          ? entry.tagLocalNumber
+          : resolvedType === 'part3_short_answer'
+          ? ++part3SeqCounter.count
+          : entry.number;
+
+      const expKey = `${resolvedType}_${localNum}`;
+      matrix.explanations.set(expKey, entry.explanation);
+
+      // Only fill missing Part III answers from confirmed Part III solutions (never overwrite table answers)
+      if (resolvedType === 'part3_short_answer' && !matrix.part3.has(localNum)) {
+        const concludingValue = extractFinalValueFromSolution(entry.explanation);
         if (concludingValue) {
-          matrix.part3.set(currentQNum, {
+          matrix.part3.set(localNum, {
             answer: concludingValue,
-            acceptedAnswers: [concludingValue, concludingValue.replace(',', '.'), concludingValue.replace('.', ',')],
+            acceptedAnswers: [
+              concludingValue,
+              concludingValue.replace(',', '.'),
+              concludingValue.replace('.', ','),
+            ],
+            source: 'detailed_solution',
+            notes: 'Trích xuất từ kết luận lời giải',
+          });
+        }
+      }
+    } else if (!hasAnySectionHint) {
+      // Legacy fallback: unsectioned short-answer-only solution block ("Câu 1..7" without PHẦN III)
+      const expKey = `part3_short_answer_${entry.number}`;
+      matrix.explanations.set(expKey, entry.explanation);
+
+      if (!matrix.part3.has(entry.number) && entry.number <= Math.max(matrix.part3.size, 10)) {
+        const concludingValue = extractFinalValueFromSolution(entry.explanation);
+        if (concludingValue && matrix.part1.size > entries.length) {
+          matrix.part3.set(entry.number, {
+            answer: concludingValue,
+            acceptedAnswers: [
+              concludingValue,
+              concludingValue.replace(',', '.'),
+              concludingValue.replace('.', ','),
+            ],
             source: 'detailed_solution',
             notes: 'Trích xuất từ kết luận lời giải',
           });
         }
       }
     }
-    currentExplanationLines = [];
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    const detectedSolSec = detectSectionHeader(line);
-    if (detectedSolSec === 'part3_short_answer') {
-      finalizeExplanation();
-      currentSection = 'part3';
-      continue;
-    }
-    if (detectedSolSec === 'part2_true_false') {
-      finalizeExplanation();
-      currentSection = 'part2';
-      continue;
-    }
-    if (detectedSolSec === 'part1_single_choice') {
-      finalizeExplanation();
-      currentSection = 'part1';
-      continue;
-    }
-
-    if (
-      isExamHeaderOrInstructionLine(line) ||
-      isExamMetadataLine(line) ||
-      isLessonOrExamTitleLine(line)
-    ) {
-      continue;
-    }
-
-    const qHeaderMatch = line.match(/^(?:Câu|CÂU|Bài|BÀI)\s*(\d+)\s*[:.)]\s*(.*)$/);
-    if (qHeaderMatch && !/^(?:đến|tới)\s+câu\b/i.test(qHeaderMatch[2] || '')) {
-      finalizeExplanation();
-      currentQNum = parseInt(qHeaderMatch[1], 10);
-      if (qHeaderMatch[2]) {
-        currentExplanationLines.push(qHeaderMatch[2]);
-      }
-      continue;
-    }
-
-    if (currentQNum !== null) {
-      currentExplanationLines.push(line);
-    }
   }
-
-  finalizeExplanation();
 }
 
 /**

@@ -36,6 +36,11 @@ import {
   parseCognitiveLevelToken,
   stripLeadingCognitiveLevelTag,
 } from './cognitiveLevelTagParser';
+import {
+  isDetailedSolutionsHeader,
+  mapDetailedSolutionsToQuestions,
+  parseDetailedSolutionsBlock,
+} from './detailedSolutionParser';
 
 export {
   detectSectionHeader,
@@ -44,6 +49,8 @@ export {
   extractTextFromPdfDetailed,
   isExamMetadataLine,
   isLessonOrExamTitleLine,
+  parseDetailedSolutionsBlock,
+  mapDetailedSolutionsToQuestions,
 };
 export type { SectionDetectionCandidate, ExamHeaderExtractionResult, PdfExtractionResult };
 
@@ -938,8 +945,12 @@ export function parseExamContent(
   for (let idx = headerMeta.bodyStartIndex; idx < lines.length; idx++) {
     const line = lines[idx];
 
-    // Stop at end-of-exam markers ("Hết", "ĐÁP ÁN")
-    if (/^[\-–—*_\s|]*HẾT[\-–—*_\s|]*$/i.test(line) || /^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*[:\-–—])?$/i.test(line)) {
+    // Stop at end-of-exam markers ("Hết", "ĐÁP ÁN", "HƯỚNG DẪN GIẢI CHI TIẾT")
+    if (
+      /^[\-–—*_\s|]*HẾT[\-–—*_\s|]*$/i.test(line) ||
+      /^(?:BẢNG\s+)?ĐÁP\s*ÁN(?:\s*[:\-–—])?$/i.test(line) ||
+      isDetailedSolutionsHeader(line)
+    ) {
       flushActiveBlock();
       break;
     }
@@ -1268,13 +1279,37 @@ export function parseExamContent(
       };
     }
 
-    // Attach detailed solution if available
-    const expKey = `${question.type}_${promptNum}`;
-    if (answerKeys.explanations.has(expKey)) {
-      question.explanation = answerKeys.explanations.get(expKey);
+    // Attach section-keyed explanation as initial fallback
+    const localCounter =
+      question.type === 'part1_single_choice'
+        ? p1Counter
+        : question.type === 'part2_true_false'
+        ? p2Counter
+        : p3Counter;
+    const expKeyByCounter = `${question.type}_${localCounter}`;
+    const expKeyByPrompt = `${question.type}_${promptNum}`;
+    if (answerKeys.explanations.has(expKeyByCounter)) {
+      question.explanation = answerKeys.explanations.get(expKeyByCounter);
+    } else if (answerKeys.explanations.has(expKeyByPrompt)) {
+      question.explanation = answerKeys.explanations.get(expKeyByPrompt);
     }
 
     questions.push(question);
+  }
+
+  // Reconcile detailed solutions from "HƯỚNG DẪN GIẢI CHI TIẾT:" across Part I, Part II, Part III
+  // (handles continuous 1..20 numbering, [HH12-...]/[HH12-TF-...]/[HH12-SA-...] tags, and sectioned solutions)
+  if (answerKeys.detailedSolutions.length > 0) {
+    const mappedSolutions = mapDetailedSolutionsToQuestions(
+      questions,
+      answerKeys.detailedSolutions
+    );
+    for (const q of questions) {
+      const mappedExp = mappedSolutions.get(q.id);
+      if (mappedExp) {
+        q.explanation = mappedExp;
+      }
+    }
   }
 
   // Finalize DetectedExamSection array with accurate counts & resolved dominant type for ambiguous sections
