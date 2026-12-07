@@ -415,16 +415,35 @@ export function sanitizeExamForStudent(exam: Exam): Exam {
   const safeQuestions = rawQuestions.filter((q) => q && typeof q === 'object').map(sanitizeQuestionForStudent);
 
   const cleanPublicCode = normalizePublicExamCode(exam?.publicCode);
+  const safeGrade =
+    exam?.grade && ['10', '11', '12', 'chuyen_hsg'].includes(String(exam.grade))
+      ? exam.grade
+      : '12';
+  const safeTitle = (exam?.title || '').trim().slice(0, 300) || 'Bài kiểm tra HQTest';
+  const safeAuthorName = (exam?.authorName || '').trim().slice(0, 150) || 'Giáo viên';
+  const safeTopic =
+    typeof exam?.topic === 'string' && exam.topic.trim()
+      ? (exam.topic.trim().slice(0, 64) as Exam['topic'])
+      : undefined;
+  const safeDuration = Math.max(1, Math.min(600, Math.round(Number(exam?.durationMinutes) || 45)));
+  const safeTotalQuestions = Math.max(0, Math.min(200, safeQuestions.length));
+  const safeTotalScore = Math.max(
+    0,
+    Math.min(100, Number.isFinite(Number(exam?.totalScore)) ? Number(exam.totalScore) : 10.0)
+  );
+  const safeOpenAt = typeof exam?.openAt === 'string' && exam.openAt.trim() ? exam.openAt.trim().slice(0, 64) : undefined;
+  const safeCloseAt = typeof exam?.closeAt === 'string' && exam.closeAt.trim() ? exam.closeAt.trim().slice(0, 64) : undefined;
+
   return {
     id: exam?.id || '',
-    title: (exam?.title || 'Bài kiểm tra HQTest').slice(0, 300),
+    title: safeTitle,
     code: normalizeExamCode(exam?.code || ''),
     ...(cleanPublicCode ? { publicCode: cleanPublicCode } : {}),
-    grade: exam?.grade || '12',
-    ...(exam?.topic ? { topic: exam.topic } : {}),
-    durationMinutes: exam?.durationMinutes || 45,
-    totalQuestions: exam?.totalQuestions || safeQuestions.length,
-    totalScore: exam?.totalScore || 10.0,
+    grade: safeGrade,
+    ...(safeTopic ? { topic: safeTopic } : {}),
+    durationMinutes: safeDuration,
+    totalQuestions: safeTotalQuestions,
+    totalScore: safeTotalScore,
     questions: safeQuestions,
     rules: exam?.rules || {
       part1ScorePerQuestion: 0.25,
@@ -435,9 +454,9 @@ export function sanitizeExamForStudent(exam: Exam): Exam {
     shuffleQuestions: !!exam?.shuffleQuestions,
     shuffleOptions: !!exam?.shuffleOptions,
     isPublished: !!exam?.isPublished,
-    ...(exam?.openAt ? { openAt: exam.openAt } : {}),
-    ...(exam?.closeAt ? { closeAt: exam.closeAt } : {}),
-    maxAttempts: exam?.maxAttempts ?? 1,
+    ...(safeOpenAt ? { openAt: safeOpenAt } : {}),
+    ...(safeCloseAt ? { closeAt: safeCloseAt } : {}),
+    maxAttempts: normalizeMaxAttempts(exam?.maxAttempts),
     showScoreAfterSubmit: !!exam?.showScoreAfterSubmit,
     showAnswersAfterSubmit:
       typeof exam?.allowAnswerReview === 'boolean'
@@ -460,9 +479,9 @@ export function sanitizeExamForStudent(exam: Exam): Exam {
       ? { assignedClassCodes: exam.assignedClassCodes.slice(0, 100) }
       : {}),
     authorId: '',
-    authorName: (exam?.authorName || 'Giáo viên').slice(0, 150),
-    createdAt: exam?.createdAt || '',
-    updatedAt: exam?.updatedAt || '',
+    authorName: safeAuthorName,
+    createdAt: typeof exam?.createdAt === 'string' ? exam.createdAt.slice(0, 64) : '',
+    updatedAt: typeof exam?.updatedAt === 'string' ? exam.updatedAt.slice(0, 64) : '',
   };
 }
 
@@ -645,31 +664,64 @@ export async function syncExamToFirestore(
     normalizePublicExamCode(exam.publicCode) ||
     normalizePublicExamCode(existingData?.publicCode) ||
     undefined;
+  const safeGrade =
+    exam.grade && ['10', '11', '12', 'chuyen_hsg'].includes(String(exam.grade))
+      ? exam.grade
+      : '12';
+  const safeTitle = (exam.title || '').trim().slice(0, 300) || 'Đề kiểm tra HQTest';
+  const safeAuthorName =
+    (exam.authorName || user.displayName || 'Giáo viên').trim().slice(0, 150) || 'Giáo viên';
+  const safeTopic =
+    typeof exam.topic === 'string' && exam.topic.trim() ? exam.topic.trim().slice(0, 64) : undefined;
+  const safeOpenAt =
+    typeof exam.openAt === 'string' && exam.openAt.trim() ? exam.openAt.trim().slice(0, 64) : undefined;
+  const safeCloseAt =
+    typeof exam.closeAt === 'string' && exam.closeAt.trim() ? exam.closeAt.trim().slice(0, 64) : undefined;
+  const safeQuestions = (exam.questions || []).slice(0, 200);
+  const safeDurationMinutes = Math.max(1, Math.min(600, Math.round(Number(exam.durationMinutes) || 45)));
+  const safeTotalQuestions = Math.max(0, Math.min(200, safeQuestions.length));
+  const safeTotalScore = Math.max(
+    0,
+    Math.min(100, Number.isFinite(Number(exam.totalScore)) ? Number(exam.totalScore) : 10.0)
+  );
+  const safeMaxAttempts = normalizeMaxAttempts(exam.maxAttempts);
+  const safeRules = exam.rules || {
+    part1ScorePerQuestion: 0.25,
+    part2GradingModel: 'standard_moet' as const,
+    part3ScorePerQuestion: 0.25,
+    totalTargetScore: 10.0,
+  };
+  const safeCreatedAt = (
+    (typeof existingData?.createdAt === 'string' && existingData.createdAt.trim()) ||
+    (typeof exam.createdAt === 'string' && exam.createdAt.trim()) ||
+    nowIso
+  ).slice(0, 64);
+
   const masterPayload = stripUndefinedDeep({
     id: safeId,
     examId: safeId,
     code: normalizedCode,
     ...(validPublicCode ? { publicCode: validPublicCode } : {}),
-    title: exam.title.slice(0, 300),
+    title: safeTitle,
     ...(typeof exam.description === 'string' && exam.description.trim()
       ? { description: exam.description.trim().slice(0, 1000) }
       : {}),
     ...(exam.subjectId ? { subjectId: exam.subjectId.slice(0, 64) } : {}),
     ...(exam.subjectName ? { subjectName: exam.subjectName.slice(0, 120) } : {}),
-    grade: exam.grade,
-    ...(exam.topic ? { topic: exam.topic } : {}),
+    grade: safeGrade,
+    ...(safeTopic ? { topic: safeTopic } : {}),
     folderId: normalizedFolderId,
-    durationMinutes: Math.max(1, Math.min(600, exam.durationMinutes || 45)),
-    totalQuestions: exam.questions?.length ?? exam.totalQuestions ?? 0,
-    totalScore: exam.totalScore || 10.0,
-    questions: (exam.questions || []).slice(0, 200),
-    rules: exam.rules,
+    durationMinutes: safeDurationMinutes,
+    totalQuestions: safeTotalQuestions,
+    totalScore: safeTotalScore,
+    questions: safeQuestions,
+    rules: safeRules,
     shuffleQuestions: !!exam.shuffleQuestions,
     shuffleOptions: !!exam.shuffleOptions,
     isPublished: !!exam.isPublished,
-    ...(exam.openAt ? { openAt: exam.openAt } : {}),
-    ...(exam.closeAt ? { closeAt: exam.closeAt } : {}),
-    maxAttempts: exam.maxAttempts ?? 1,
+    ...(safeOpenAt ? { openAt: safeOpenAt } : {}),
+    ...(safeCloseAt ? { closeAt: safeCloseAt } : {}),
+    maxAttempts: safeMaxAttempts,
     showScoreAfterSubmit: !!exam.showScoreAfterSubmit,
     showAnswersAfterSubmit: resolvedAllowAnswerReview,
     showSolutionsAfterSubmit: !!exam.showSolutionsAfterSubmit,
@@ -683,10 +735,17 @@ export async function syncExamToFirestore(
       ? { assignedClassCodes: exam.assignedClassCodes.slice(0, 100) }
       : {}),
     ownerId: targetOwnerId,
-    authorId: existingData ? existingData.authorId : (exam.authorId || targetOwnerId),
-    createdBy: (typeof existingData?.createdBy === 'string' && existingData.createdBy) || exam.createdBy || exam.authorId || targetOwnerId,
+    authorId:
+      (typeof existingData?.authorId === 'string' && existingData.authorId) ||
+      exam.authorId ||
+      targetOwnerId,
+    createdBy:
+      (typeof existingData?.createdBy === 'string' && existingData.createdBy) ||
+      exam.createdBy ||
+      exam.authorId ||
+      targetOwnerId,
     updatedBy: user.uid || targetOwnerId,
-    authorName: (exam.authorName || user.displayName || 'Giáo viên').slice(0, 150),
+    authorName: safeAuthorName,
     ...(exam.authorSchool?.trim()
       ? { authorSchool: exam.authorSchool.trim().slice(0, 200) }
       : typeof existingData?.authorSchool === 'string' && existingData.authorSchool
@@ -728,7 +787,7 @@ export async function syncExamToFirestore(
       : typeof existingData?.cloneCount === 'number'
       ? { cloneCount: existingData.cloneCount }
       : {}),
-    createdAt: (typeof existingData?.createdAt === 'string' && existingData.createdAt) || exam.createdAt || nowIso,
+    createdAt: safeCreatedAt,
     updatedAt: nowIso,
   });
 
@@ -749,15 +808,15 @@ export async function syncExamToFirestore(
     totalQuestions: masterPayload.totalQuestions,
     totalScore: masterPayload.totalScore,
     isPublished: masterPayload.isPublished,
-    ...(exam.openAt ? { openAt: exam.openAt } : {}),
-    ...(exam.closeAt ? { closeAt: exam.closeAt } : {}),
+    ...(safeOpenAt ? { openAt: safeOpenAt } : {}),
+    ...(safeCloseAt ? { closeAt: safeCloseAt } : {}),
     requiresPassword: resolvedRequiresPassword,
     allowAnswerReview: resolvedAllowAnswerReview,
     answerReviewMinScore: resolvedMinScore,
     answerReviewEnabledAt: resolvedEnabledAt,
     showScoreAfterSubmit: !!exam.showScoreAfterSubmit,
     showSolutionsAfterSubmit: !!exam.showSolutionsAfterSubmit,
-    maxAttempts: exam.maxAttempts ?? 1,
+    maxAttempts: safeMaxAttempts,
     authorName: masterPayload.authorName,
     ownerId: targetOwnerId,
     updatedAt: nowIso,
@@ -770,6 +829,15 @@ export async function syncExamToFirestore(
     ...exam,
     id: safeId,
     code: normalizedCode,
+    title: masterPayload.title,
+    grade: masterPayload.grade,
+    durationMinutes: masterPayload.durationMinutes,
+    totalQuestions: masterPayload.totalQuestions,
+    totalScore: masterPayload.totalScore,
+    rules: masterPayload.rules,
+    maxAttempts: safeMaxAttempts,
+    authorName: masterPayload.authorName,
+    createdAt: safeCreatedAt,
     ...(validPublicCode ? { publicCode: validPublicCode } : {}),
     requiresPassword: resolvedRequiresPassword,
     passwordUpdatedAt: resolvedPasswordUpdatedAt,
@@ -782,6 +850,7 @@ export async function syncExamToFirestore(
     ...sanitized,
     questions: masterPayload.isPublished ? sanitized.questions : [],
     ownerId: targetOwnerId,
+    createdAt: safeCreatedAt,
     updatedAt: nowIso,
     serverUpdatedAt: serverTimestamp(),
   });
