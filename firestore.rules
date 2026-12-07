@@ -35,14 +35,16 @@ service cloud.firestore {
     function hasAdminCustomClaim() {
       return isSignedIn()
         && (
-          request.auth.token.admin == true
-          || request.auth.token.role in ['admin', 'super_admin']
+          ('admin' in request.auth.token && request.auth.token.admin == true)
+          || ('role' in request.auth.token && request.auth.token.role in ['admin', 'super_admin'])
         );
     }
 
     function isDefaultSuperAdminEmail() {
       return isSignedIn()
+        && 'email_verified' in request.auth.token
         && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
         && request.auth.token.email is string
         && request.auth.token.email.lower() in [
           'hohuyquanhtq@gmail.com',
@@ -53,25 +55,32 @@ service cloud.firestore {
 
     function hasActiveAdminMarker() {
       return isSignedIn()
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && (!('uid' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data)
           || get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.uid == request.auth.uid)
+        && 'email' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.email is string
-        && request.auth.token.email is string
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.email.lower() == request.auth.token.email.lower()
+        && 'role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
         && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['admin', 'super_admin']
-        && (get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isActive == true
-          || get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true);
+        && (('isActive' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.isActive == true)
+          || ('active' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true));
     }
 
     function isAdmin() {
-      return hasAdminCustomClaim() || hasActiveAdminMarker() || isDefaultSuperAdminEmail();
+      return isDefaultSuperAdminEmail() || hasAdminCustomClaim() || hasActiveAdminMarker();
     }
 
     function isActiveTeacher() {
       return isSignedIn() && (
         isAdmin() ||
         (userProfileExists()
+          && 'role' in currentUserData()
+          && 'status' in currentUserData()
           && currentUserData().role in ['teacher', 'admin', 'super_admin']
           && currentUserData().status in ['active', 'approved'])
       );
@@ -80,6 +89,8 @@ service cloud.firestore {
     function isActiveStudent() {
       return isSignedIn()
         && userProfileExists()
+        && 'role' in currentUserData()
+        && 'status' in currentUserData()
         && currentUserData().role == 'student'
         && currentUserData().status in ['active', 'approved'];
     }
@@ -1072,10 +1083,18 @@ service cloud.firestore {
 
     match /exams/{examId} {
       allow get: if isValidId(examId) && (
-        (isActiveTeacher() && (isOwner(existing().ownerId) || existing().share_status == 'city_public')) || isAdmin()
+        isAdmin() ||
+        (isActiveTeacher() && (
+          ('ownerId' in existing() && isOwner(existing().ownerId)) ||
+          ('share_status' in existing() && existing().share_status == 'city_public')
+        ))
       );
       allow list: if isSignedIn() && (
-        (isActiveTeacher() && (existing().ownerId == request.auth.uid || existing().share_status == 'city_public')) || isAdmin()
+        isAdmin() ||
+        (isActiveTeacher() && (
+          ('ownerId' in existing() && existing().ownerId == request.auth.uid) ||
+          ('share_status' in existing() && existing().share_status == 'city_public')
+        ))
       );
       allow create: if isValidId(examId)
         && isValidExamMaster(incoming())
@@ -1083,12 +1102,12 @@ service cloud.firestore {
         && incoming().serverCreatedAt == request.time
         && incoming().serverUpdatedAt == request.time
         && (
+          isAdmin() ||
           (isActiveTeacher()
             && incoming().ownerId == request.auth.uid
             && (!('share_status' in incoming()) || incoming().share_status == 'private')
             && (!('cityApprovedBy' in incoming()) || incoming().cityApprovedBy == null)
-            && (!('cityApprovedAt' in incoming()) || incoming().cityApprovedAt == null)) ||
-          isAdmin()
+            && (!('cityApprovedAt' in incoming()) || incoming().cityApprovedAt == null))
         );
       allow update: if isValidId(examId)
         && isValidExamMaster(incoming())
@@ -1652,6 +1671,7 @@ service cloud.firestore {
 
     function isStudentEmailMatch(data) {
       return isSignedIn()
+        && 'email' in request.auth.token
         && request.auth.token.email is string
         && (
           (
