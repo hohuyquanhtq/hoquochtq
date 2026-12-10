@@ -294,6 +294,15 @@ export default function App() {
   const [directJoinMessage, setDirectJoinMessage] = useState<string | undefined>(undefined);
 
   const activeUid = userProfile?.uid || userProfile?.id || '';
+  const activeUserRole = userProfile?.role;
+  const isTeacherOrAdmin = isTeacherOrAdminRole(activeUserRole);
+  const isAdminScope = isSuperAdminUser(userProfile);
+  const isLiveMonitoringTab = activeTab === 'exam_results';
+
+  const userProfileRef = useRef<User | null>(userProfile);
+  userProfileRef.current = userProfile;
+  const hydratedUidRef = useRef<string | null>(null);
+  const fetchedStudentSubsUidRef = useRef<string | null>(null);
 
   // Protect ongoing exam session from accidental Back button / swipe exit
   useNavigationGuard(
@@ -431,51 +440,68 @@ export default function App() {
     }
   }, [setLocalUpdatedProfile]);
 
+  // Hydrate workspace from Firestore ONCE per authenticated UID (never re-trigger on tab/profile updates)
   useEffect(() => {
-    if (authState === 'authenticated' && userProfile) {
-      void hydrateAuthenticatedWorkspace(userProfile);
-      if (pendingExamEntryAfterAuth) return;
-      setActiveTab(
-        (prev) => {
-          if (
-            guestExamMode ||
-            prev === 'exam_landing' ||
-            prev === 'take_exam' ||
-            prev === 'review_submission'
-          ) {
-            return prev;
-          }
-          const defaultForRole = getDefaultTabForRole(userProfile.role);
-          // Preserve a valid tab restored from URL ?tab=... (or already navigated to)
-          if (
-            isTabAllowedForRole(prev, userProfile.role) &&
-            !(
-              isSuperAdminRole(userProfile.role) &&
-              prev === 'dashboard' &&
-              initialExplicitTabRef.current !== 'dashboard'
-            )
-          ) {
-            return prev;
-          }
-          return defaultForRole;
-        },
-        { replace: true, skipGuard: true }
-      );
-    } else if (authState === 'unauthenticated' || authState === 'locked' || authState === 'rejected' || authState === 'pending_approval') {
+    if (authState === 'authenticated' && activeUid && userProfileRef.current) {
+      if (hydratedUidRef.current !== activeUid) {
+        hydratedUidRef.current = activeUid;
+        void hydrateAuthenticatedWorkspace(userProfileRef.current);
+      }
+    } else if (
+      authState === 'unauthenticated' ||
+      authState === 'locked' ||
+      authState === 'rejected' ||
+      authState === 'pending_approval'
+    ) {
+      hydratedUidRef.current = null;
+      fetchedStudentSubsUidRef.current = null;
       resetWorkspaceMemoryState();
     }
-  }, [authState, userProfile, hydrateAuthenticatedWorkspace, resetWorkspaceMemoryState, guestExamMode, pendingExamEntryAfterAuth, setActiveTab]);
+  }, [authState, activeUid, hydrateAuthenticatedWorkspace, resetWorkspaceMemoryState]);
 
+  // Keep active tab aligned with authenticated user's role without triggering Firestore reads
+  useEffect(() => {
+    if (authState !== 'authenticated' || !activeUserRole) return;
+    if (pendingExamEntryAfterAuth) return;
+    setActiveTab(
+      (prev) => {
+        if (
+          guestExamMode ||
+          prev === 'exam_landing' ||
+          prev === 'take_exam' ||
+          prev === 'review_submission'
+        ) {
+          return prev;
+        }
+        const defaultForRole = getDefaultTabForRole(activeUserRole);
+        // Preserve a valid tab restored from URL ?tab=... (or already navigated to)
+        if (
+          isTabAllowedForRole(prev, activeUserRole) &&
+          !(
+            isSuperAdminRole(activeUserRole) &&
+            prev === 'dashboard' &&
+            initialExplicitTabRef.current !== 'dashboard'
+          )
+        ) {
+          return prev;
+        }
+        return defaultForRole;
+      },
+      { replace: true, skipGuard: true }
+    );
+  }, [authState, activeUserRole, guestExamMode, pendingExamEntryAfterAuth, setActiveTab]);
+
+  // Keep realtime onSnapshot ONLY on the live score monitoring screen (`exam_results`)
   useEffect(() => {
     if (
       authState !== 'authenticated' ||
       !activeUid ||
-      !isTeacherOrAdminRole(userProfile?.role)
+      !isTeacherOrAdmin ||
+      !isLiveMonitoringTab
     ) {
       return;
     }
 
-    const isAdminScope = isSuperAdminUser(userProfile);
     const unsubscribe = subscribeTeacherSubmissions(
       activeUid,
       (liveSubs) => {
@@ -496,14 +522,14 @@ export default function App() {
     return () => {
       unsubscribe();
     };
-  }, [authState, activeUid, userProfile]);
+  }, [authState, activeUid, isTeacherOrAdmin, isAdminScope, isLiveMonitoringTab]);
 
   const handleRefreshTeacherSubmissions = useCallback(async () => {
     if (!activeUid) return;
     setIsRefreshingSubmissions(true);
     try {
       const fresh = await fetchTeacherSubmissionsFromFirestore(activeUid, {
-        isAdmin: isSuperAdminUser(userProfile),
+        isAdmin: isAdminScope,
       });
       setSubmissions(fresh);
       StorageService.saveSubmissions(fresh, activeUid);
@@ -518,7 +544,7 @@ export default function App() {
     } finally {
       setIsRefreshingSubmissions(false);
     }
-  }, [activeUid, userProfile]);
+  }, [activeUid, isAdminScope]);
 
   const reloadDataFromStorage = useCallback(() => {
     if (!activeUid) return;
@@ -585,23 +611,25 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (authState === 'authenticated' && userProfile && pendingExamEntryAfterAuth) {
+    if (authState === 'authenticated' && activeUid && pendingExamEntryAfterAuth) {
       const entryToResume = pendingExamEntryAfterAuth;
       setPendingExamEntryAfterAuth(null);
       void resolveDirectExamByCode(entryToResume.value, entryToResume.kind);
     }
-  }, [authState, userProfile, pendingExamEntryAfterAuth, resolveDirectExamByCode]);
+  }, [authState, activeUid, pendingExamEntryAfterAuth, resolveDirectExamByCode]);
 
-  // Refresh live student submissions from Firestore when opening an exam link directly
+  // Fetch student submissions ONCE per session when opening an exam link directly (avoid re-fetching on every tab revisit)
   useEffect(() => {
     if (
       activeTab !== 'exam_landing' ||
       !activeUid ||
-      isTeacherOrAdminRole(userProfile?.role)
+      isTeacherOrAdmin ||
+      fetchedStudentSubsUidRef.current === activeUid
     ) {
       return;
     }
     let cancelled = false;
+    fetchedStudentSubsUidRef.current = activeUid;
     void fetchStudentSubmissionsFromFirestore(activeUid).then((cloudSubs) => {
       if (cancelled || cloudSubs.length === 0) return;
       setSubmissions((prev) => {
@@ -622,7 +650,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeTab, activeUid, userProfile?.role]);
+  }, [activeTab, activeUid, isTeacherOrAdmin]);
 
   const resolveDirectExamFromUrl = useCallback(async () => {
     if (typeof window === 'undefined') return;
@@ -631,7 +659,7 @@ export default function App() {
     await resolveDirectExamByCode(entry.value, entry.kind);
   }, [resolveDirectExamByCode]);
 
-  // URL Routing, QR Scan Detection & Cross-Tab Storage Sync
+  // URL Routing, QR Scan Detection & Cross-Tab Storage Sync (decoupled from userProfile updates)
   useEffect(() => {
     const handleStorageUpdate = () => {
       reloadDataFromStorage();
@@ -645,11 +673,12 @@ export default function App() {
         setDirectJoinCode('');
         setDirectJoinEntryKind('examCode');
         setGuestExamMode(false);
+        const currentRole = userProfileRef.current?.role;
         setActiveTab(
           (prev) =>
             prev === 'exam_landing'
-              ? userProfile
-                ? getDefaultTabForRole(userProfile.role)
+              ? currentRole
+                ? getDefaultTabForRole(currentRole)
                 : 'dashboard'
               : prev,
           { replace: true, skipGuard: true }
@@ -670,7 +699,7 @@ export default function App() {
       window.removeEventListener('popstate', handleRouteChange);
       window.removeEventListener('hashchange', handleRouteChange);
     };
-  }, [reloadDataFromStorage, resolveDirectExamFromUrl, userProfile]);
+  }, [reloadDataFromStorage, resolveDirectExamFromUrl, setActiveTab]);
 
   const clearExamUrlParam = () => {
     if (typeof window !== 'undefined') {
@@ -1140,7 +1169,10 @@ export default function App() {
 
   const handleRefreshTeacherHub = async () => {
     if (!activeUid || !userProfile) return;
-    const ws = await fetchTeacherWorkspaceFromFirestore(activeUid, userProfile.email);
+    const ws = await fetchTeacherWorkspaceFromFirestore(activeUid, userProfile.email, {
+      isAdmin: isAdminScope,
+      forceRefresh: true,
+    });
     setClasses(ws.classes);
     setEnrollments(ws.enrollments);
   };

@@ -49,6 +49,13 @@ import {
   reconcileHubProfilesByEmailOnAuth,
   syncAndLinkStudentWithHubByEmail,
 } from './hubService';
+import {
+  USER_PROFILE_CACHE_TTL_MS,
+  getCachedValue,
+  invalidateCacheByPrefix,
+  removeCachedValue,
+  setCachedValue,
+} from '../utils/firestoreCache';
 
 export {
   DEFAULT_SUPER_ADMIN_EMAILS,
@@ -753,13 +760,15 @@ async function readTrustedAdminStatusInternal(
 
   try {
     const adminRef = doc(db, 'admins', fbUser.uid);
-    const adminSnap = await getDocFromServer(adminRef).catch((serverErr) => {
-      const code = ((serverErr as { code?: string })?.code || '').toLowerCase();
-      if (code.includes('unavailable')) {
-        return getDoc(adminRef);
-      }
-      throw serverErr;
-    });
+    const adminSnap = options?.forceTokenRefresh
+      ? await getDocFromServer(adminRef).catch((serverErr) => {
+          const code = ((serverErr as { code?: string })?.code || '').toLowerCase();
+          if (code.includes('unavailable')) {
+            return getDoc(adminRef);
+          }
+          throw serverErr;
+        })
+      : await getDoc(adminRef);
     adminDocExists = adminSnap.exists();
     if (adminSnap.exists()) {
       const data = adminSnap.data() as Record<string, unknown>;
@@ -879,13 +888,15 @@ export async function inspectAccountSyncStatus(
 
   try {
     const userRef = doc(db, 'users', fbUser.uid);
-    const userSnap = await getDocFromServer(userRef).catch((serverErr) => {
-      const code = ((serverErr as { code?: string })?.code || '').toLowerCase();
-      if (code.includes('unavailable')) {
-        return getDoc(userRef);
-      }
-      throw serverErr;
-    });
+    const userSnap = forceTokenRefresh
+      ? await getDocFromServer(userRef).catch((serverErr) => {
+          const code = ((serverErr as { code?: string })?.code || '').toLowerCase();
+          if (code.includes('unavailable')) {
+            return getDoc(userRef);
+          }
+          throw serverErr;
+        })
+      : await getDoc(userRef);
     userSnapExists = userSnap.exists();
     raw = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
   } catch (err) {
@@ -942,12 +953,43 @@ export async function inspectAccountSyncStatus(
   };
 }
 
+const inFlightProfileFetches = new Map<string, Promise<User | null>>();
+
 export async function fetchUserProfileFromFirestore(
   fbUser: FirebaseUser,
   forceServer = false
 ): Promise<User | null> {
   if (firebaseInitError || !fbUser?.uid) return null;
 
+  const profileCacheKey = `user_profile:${fbUser.uid}`;
+  if (!forceServer) {
+    const cachedProfile = getCachedValue<User>(profileCacheKey);
+    if (cachedProfile && cachedProfile.uid === fbUser.uid) {
+      return cachedProfile;
+    }
+  }
+
+  const inflightKey = `${fbUser.uid}:${forceServer ? 'server' : 'cache'}`;
+  const existingTask = inFlightProfileFetches.get(inflightKey);
+  if (existingTask) return existingTask;
+
+  const task = fetchUserProfileFromFirestoreInternal(fbUser, forceServer).then((resolved) => {
+    if (resolved && resolved.uid === fbUser.uid) {
+      setCachedValue(profileCacheKey, resolved, USER_PROFILE_CACHE_TTL_MS);
+    }
+    return resolved;
+  }).finally(() => {
+    inFlightProfileFetches.delete(inflightKey);
+  });
+
+  inFlightProfileFetches.set(inflightKey, task);
+  return task;
+}
+
+async function fetchUserProfileFromFirestoreInternal(
+  fbUser: FirebaseUser,
+  forceServer = false
+): Promise<User | null> {
   const userPath = `users/${fbUser.uid}`;
   const userRef = doc(db, 'users', fbUser.uid);
   const cleanEmail = (fbUser.email || '').trim().toLowerCase();
@@ -1162,6 +1204,7 @@ export async function autoInitializeDefaultStudentProfile(
       }
     }
 
+    setCachedValue(`user_profile:${fbUser.uid}`, resolvedUser, USER_PROFILE_CACHE_TTL_MS);
     return {
       success: true,
       user: resolvedUser,
@@ -1406,6 +1449,7 @@ export async function syncUserProfileByUid(
 
     const verifiedRaw = verifySnap.data() as Record<string, unknown>;
     let verifiedUser = parseUserDoc(currentFbUser.uid, currentFbUser, verifiedRaw, hasTrustedAdminAuthority);
+    setCachedValue(`user_profile:${currentFbUser.uid}`, verifiedUser, USER_PROFILE_CACHE_TTL_MS);
 
     if (wantsAdminRole && (!isSuperAdminRole(verifiedUser.role) || !isApprovedAccountStatus(verifiedUser.status))) {
       return {
@@ -1836,6 +1880,11 @@ export async function reloadAndRefreshCurrentUser(): Promise<{
 
 export async function logoutAccount(): Promise<void> {
   clearPendingDraft();
+  invalidateCacheByPrefix('user_profile:');
+  invalidateCacheByPrefix('teacher_ws:');
+  invalidateCacheByPrefix('student_ws:');
+  invalidateCacheByPrefix('admin_users:');
+  invalidateCacheByPrefix('city_');
   if (firebaseInitError) return;
   await signOut(auth);
 }
@@ -1894,6 +1943,8 @@ export async function joinClassByCode(
       });
     }
     await batch.commit();
+    removeCachedValue(`user_profile:${auth.currentUser.uid}`);
+    invalidateCacheByPrefix(`student_ws:${auth.currentUser.uid}`);
 
     return { success: true, enrollment };
   } catch (err) {

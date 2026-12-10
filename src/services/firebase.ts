@@ -9,12 +9,15 @@ import {
 import {
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   doc,
   getDocFromServer,
   getDoc,
   collection,
   query,
   where,
+  limit,
   getDocs,
   setDoc,
   writeBatch,
@@ -32,6 +35,12 @@ import {
 } from '../utils/urlHelper';
 import { normalizeMaxAttempts } from '../utils/examAttempts';
 import { normalizeFolderId } from '../utils/folderTree';
+import {
+  EXAM_LOOKUP_CACHE_TTL_MS,
+  getCachedValue,
+  invalidateCacheByPrefix,
+  setCachedValue,
+} from '../utils/firestoreCache';
 
 function cleanEnvStr(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -77,7 +86,27 @@ try {
     throw new Error('Thiếu cấu hình Firebase (apiKey / projectId / appId).');
   }
   app = getApps().length > 0 ? getApp() : initializeApp(resolvedConfig);
-  db = getFirestore(app, resolvedConfig.firestoreDatabaseId);
+  try {
+    db = initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      resolvedConfig.firestoreDatabaseId
+    );
+  } catch {
+    try {
+      db = initializeFirestore(
+        app,
+        { localCache: persistentLocalCache() },
+        resolvedConfig.firestoreDatabaseId
+      );
+    } catch {
+      db = getFirestore(app, resolvedConfig.firestoreDatabaseId);
+    }
+  }
   auth = getAuth(app);
 } catch (initErr) {
   firebaseInitError = initErr instanceof Error ? initErr.message : String(initErr);
@@ -159,13 +188,15 @@ if (resolvedHubConfig.hasExplicitExternalConfig) {
       );
 
     try {
+      const hubCacheSettings = {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      };
       dbHub = resolvedHubConfig.firestoreDatabaseId
-        ? initializeFirestore(
-            hubApp,
-            { experimentalAutoDetectLongPolling: true },
-            resolvedHubConfig.firestoreDatabaseId
-          )
-        : initializeFirestore(hubApp, { experimentalAutoDetectLongPolling: true });
+        ? initializeFirestore(hubApp, hubCacheSettings, resolvedHubConfig.firestoreDatabaseId)
+        : initializeFirestore(hubApp, hubCacheSettings);
     } catch {
       // Firestore already initialized for this app instance (e.g. HMR/reload)
       dbHub = resolvedHubConfig.firestoreDatabaseId
@@ -240,9 +271,18 @@ export function getFirebaseProjectInfo(): {
   };
 }
 
-// Required Firestore connectivity probe on startup
+// Firestore connectivity probe — run at most once per browser session to save daily read quota
+const CONN_CHECK_SESSION_KEY = 'hqtest_fs_conn_checked_v1';
+const HUB_CONN_CHECK_SESSION_KEY = 'hqtest_hub_fs_conn_checked_v1';
+
 async function testFirestoreConnection(): Promise<void> {
   if (firebaseInitError) return;
+  try {
+    if (window.sessionStorage.getItem(CONN_CHECK_SESSION_KEY) === '1') return;
+    window.sessionStorage.setItem(CONN_CHECK_SESSION_KEY, '1');
+  } catch {
+    // proceed if sessionStorage unavailable
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -253,6 +293,12 @@ async function testFirestoreConnection(): Promise<void> {
 }
 async function testHubFirestoreConnection(): Promise<void> {
   if (!resolvedHubConfig.hasExplicitExternalConfig || hubFallbackToPrimary || hubInitError) return;
+  try {
+    if (window.sessionStorage.getItem(HUB_CONN_CHECK_SESSION_KEY) === '1') return;
+    window.sessionStorage.setItem(HUB_CONN_CHECK_SESSION_KEY, '1');
+  } catch {
+    // proceed if sessionStorage unavailable
+  }
   try {
     await getDocFromServer(doc(dbHub, 'test', 'connection'));
   } catch (error) {
@@ -653,9 +699,9 @@ export async function syncExamToFirestore(
 
   const batch = writeBatch(db);
 
-  // 1. Private master exam
+  // 1. Private master exam (use cache-aware getDoc to avoid redundant server read units)
   const examRef = doc(db, 'exams', safeId);
-  const existingMaster = await getDocFromServer(examRef).catch(() => getDoc(examRef).catch(() => null));
+  const existingMaster = await getDoc(examRef).catch(() => null);
   const existingData = existingMaster?.exists() ? existingMaster.data() : null;
   const existingCreatedAt = existingData?.serverCreatedAt ?? null;
   const normalizedFolderId = normalizeFolderId(exam.folderId);
@@ -877,6 +923,9 @@ export async function syncExamToFirestore(
 
   try {
     await batch.commit();
+    invalidateCacheByPrefix('exam_lookup:');
+    invalidateCacheByPrefix('teacher_ws:');
+    invalidateCacheByPrefix('city_exams:');
     return { synced: true };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `exams/${safeId}`);
@@ -899,6 +948,9 @@ export async function deleteExamFromFirestore(exam: Exam): Promise<void> {
   }
   try {
     await batch.commit();
+    invalidateCacheByPrefix('exam_lookup:');
+    invalidateCacheByPrefix('teacher_ws:');
+    invalidateCacheByPrefix('city_exams:');
     if (normalizedCode) {
       const { deleteDoc } = await import('firebase/firestore');
       await deleteDoc(doc(db, 'examSecrets', normalizedCode)).catch(() => {});
@@ -922,6 +974,8 @@ export async function fetchTeacherExamsFromFirestore(uid: string): Promise<Exam[
   }
 }
 
+const SUBMISSIONS_QUERY_LIMIT = 500;
+
 export async function fetchTeacherSubmissionsFromFirestore(
   uid: string,
   options?: { isAdmin?: boolean }
@@ -938,13 +992,19 @@ export async function fetchTeacherSubmissionsFromFirestore(
   try {
     if (options?.isAdmin) {
       try {
-        const allSnap = await getDocs(collection(db, 'submissions'));
+        const allSnap = await getDocs(
+          query(collection(db, 'submissions'), limit(SUBMISSIONS_QUERY_LIMIT))
+        );
         return mapSnap(allSnap);
       } catch (adminErr) {
         console.warn('[HQTest Firestore] Admin full submissions query fallback to ownerId:', adminErr);
       }
     }
-    const q = query(collection(db, 'submissions'), where('ownerId', '==', uid));
+    const q = query(
+      collection(db, 'submissions'),
+      where('ownerId', '==', uid),
+      limit(SUBMISSIONS_QUERY_LIMIT)
+    );
     const snap = await getDocs(q);
     return mapSnap(snap);
   } catch (error) {
@@ -967,8 +1027,12 @@ export function subscribeTeacherSubmissions(
 
   const startListener = (useAllScope: boolean) => {
     const q = useAllScope
-      ? collection(db, 'submissions')
-      : query(collection(db, 'submissions'), where('ownerId', '==', uid));
+      ? query(collection(db, 'submissions'), limit(SUBMISSIONS_QUERY_LIMIT))
+      : query(
+          collection(db, 'submissions'),
+          where('ownerId', '==', uid),
+          limit(SUBMISSIONS_QUERY_LIMIT)
+        );
 
     activeUnsub = onSnapshot(
       q,
@@ -1068,7 +1132,60 @@ function classifyFirestoreError(error: unknown): {
   };
 }
 
-export async function fetchPublicExamFromFirestore(rawCode: string): Promise<CloudExamLookupResult> {
+const inFlightExamLookups = new Map<string, Promise<CloudExamLookupResult>>();
+
+/**
+ * Re-checks live openAt/closeAt time windows on a cached exam lookup result.
+ * Returns null if the cached status needs a fresh server check (e.g., exam just opened).
+ */
+function revalidateCachedExamLookup(cached: CloudExamLookupResult): CloudExamLookupResult | null {
+  if (cached.status === 'found' && cached.exam) {
+    const now = new Date();
+    if (cached.exam.openAt) {
+      const openTime = new Date(cached.exam.openAt);
+      if (!isNaN(openTime.getTime()) && now < openTime) {
+        return {
+          status: 'not_started',
+          exam: cached.exam,
+          ownerId: cached.ownerId,
+          message: `Bài thi chưa đến giờ mở phòng. Thời gian bắt đầu: ${openTime.toLocaleString('vi-VN')}`,
+        };
+      }
+    }
+    if (cached.exam.closeAt) {
+      const closeTime = new Date(cached.exam.closeAt);
+      if (!isNaN(closeTime.getTime()) && now > closeTime) {
+        return {
+          status: 'expired',
+          exam: cached.exam,
+          ownerId: cached.ownerId,
+          message: `Bài thi đã hết thời hạn tham gia lúc: ${closeTime.toLocaleString('vi-VN')}`,
+        };
+      }
+    }
+    return cached;
+  }
+
+  if (cached.status === 'not_started' && cached.exam?.openAt) {
+    const openTime = new Date(cached.exam.openAt);
+    if (!isNaN(openTime.getTime()) && new Date() >= openTime) {
+      // Exam has now opened — bypass cache so student gets questions immediately
+      return null;
+    }
+    return cached;
+  }
+
+  if (cached.status === 'expired') {
+    return cached;
+  }
+
+  return null;
+}
+
+export async function fetchPublicExamFromFirestore(
+  rawCode: string,
+  options?: { forceRefresh?: boolean }
+): Promise<CloudExamLookupResult> {
   if (firebaseInitError) {
     return {
       status: 'firebase_not_initialized',
@@ -1079,187 +1196,216 @@ export async function fetchPublicExamFromFirestore(rawCode: string): Promise<Clo
   const normalized = normalizeExamCode(rawCode);
   const compact = normalizeExamCodeCompact(rawCode);
   const candidateCodes = Array.from(new Set([normalized, compact].filter(Boolean)));
+  const authScope = auth?.currentUser?.uid || 'guest';
+  const cacheKey = `exam_lookup:code:${normalized || compact}:${authScope}`;
 
-  let lastNonNotFoundFailure: CloudExamLookupResult | null = null;
-
-  for (const code of candidateCodes) {
-    if (!/^[A-Z0-9-]+$/.test(code) || code.length < 2 || code.length > 32) continue;
-    try {
-      const statusSnap = await getDoc(doc(db, 'examStatus', code));
-      if (!statusSnap.exists()) continue;
-
-      const statusData = statusSnap.data() as {
-        examCode?: string;
-        publicCode?: string;
-        examId?: string;
-        title?: string;
-        grade?: Exam['grade'];
-        durationMinutes?: number;
-        totalQuestions?: number;
-        totalScore?: number;
-        isPublished?: boolean;
-        openAt?: string;
-        closeAt?: string;
-        requiresPassword?: boolean;
-        allowAnswerReview?: boolean;
-        answerReviewMinScore?: number;
-        answerReviewEnabledAt?: string | null;
-        showScoreAfterSubmit?: boolean;
-        showSolutionsAfterSubmit?: boolean;
-        maxAttempts?: number;
-        authorName?: string;
-        ownerId?: string;
-      };
-
-      const recordExamCode = normalizeExamCode(statusData.examCode || code);
-      if (recordExamCode !== code && normalizeExamCodeCompact(recordExamCode) !== normalizeExamCodeCompact(code)) {
-        continue;
-      }
-
-      const resolvedPublicCode = normalizePublicExamCode(statusData.publicCode);
-      const placeholderExam: Exam = {
-        id: statusData.examId || code,
-        code: recordExamCode,
-        ...(resolvedPublicCode ? { publicCode: resolvedPublicCode } : {}),
-        title: statusData.title || `Bài thi ${recordExamCode}`,
-        grade: statusData.grade || '12',
-        durationMinutes: statusData.durationMinutes || 45,
-        totalQuestions: statusData.totalQuestions || 0,
-        totalScore: statusData.totalScore || 10.0,
-        questions: [],
-        rules: {
-          part1ScorePerQuestion: 0.25,
-          part2GradingModel: 'standard_moet',
-          part3ScorePerQuestion: 0.25,
-          totalTargetScore: 10.0,
-        },
-        shuffleQuestions: false,
-        shuffleOptions: false,
-        isPublished: !!statusData.isPublished,
-        openAt: statusData.openAt,
-        closeAt: statusData.closeAt,
-        maxAttempts: normalizeMaxAttempts(statusData.maxAttempts),
-        showScoreAfterSubmit:
-          typeof statusData.showScoreAfterSubmit === 'boolean' ? statusData.showScoreAfterSubmit : true,
-        showAnswersAfterSubmit:
-          typeof statusData.allowAnswerReview === 'boolean' ? statusData.allowAnswerReview : false,
-        showSolutionsAfterSubmit: !!statusData.showSolutionsAfterSubmit,
-        allowReviewLater: false,
-        requiresPassword: !!statusData.requiresPassword,
-        ...(typeof statusData.allowAnswerReview === 'boolean'
-          ? { allowAnswerReview: statusData.allowAnswerReview }
-          : {}),
-        ...(typeof statusData.answerReviewMinScore === 'number'
-          ? { answerReviewMinScore: statusData.answerReviewMinScore }
-          : {}),
-        ...(statusData.answerReviewEnabledAt !== undefined
-          ? { answerReviewEnabledAt: statusData.answerReviewEnabledAt }
-          : {}),
-        authorId: '',
-        authorName: statusData.authorName || 'Giáo viên',
-        createdAt: '',
-        updatedAt: '',
-      };
-
-      if (!statusData.isPublished) {
-        return {
-          status: 'not_published',
-          exam: placeholderExam,
-          ownerId: statusData.ownerId,
-          message: `Bài thi "${placeholderExam.title}" (Mã: ${placeholderExam.code}) hiện đang ở trạng thái Bản nháp hoặc đã được giáo viên đóng phòng thi.`,
-        };
-      }
-
-      const now = new Date();
-      if (statusData.openAt) {
-        const openTime = new Date(statusData.openAt);
-        if (!isNaN(openTime.getTime()) && now < openTime) {
-          return {
-            status: 'not_started',
-            exam: placeholderExam,
-            ownerId: statusData.ownerId,
-            message: `Bài thi chưa đến giờ mở phòng. Thời gian bắt đầu: ${openTime.toLocaleString('vi-VN')}`,
-          };
-        }
-      }
-
-      if (statusData.closeAt) {
-        const closeTime = new Date(statusData.closeAt);
-        if (!isNaN(closeTime.getTime()) && now > closeTime) {
-          return {
-            status: 'expired',
-            exam: placeholderExam,
-            ownerId: statusData.ownerId,
-            message: `Bài thi đã hết thời hạn tham gia lúc: ${closeTime.toLocaleString('vi-VN')}`,
-          };
-        }
-      }
-
-      // If exam is password-protected, NEVER fetch publicExams/{code} directly before unlock!
-      if (statusData.requiresPassword === true) {
-        if (auth?.currentUser) {
-          const { accessExamQuestionsOnServer } = await import('./examSecurityApi');
-          const accessRes = await accessExamQuestionsOnServer(recordExamCode);
-          if (accessRes.authorized && accessRes.exam) {
-            return {
-              status: 'found',
-              exam: sanitizeExamForStudent(accessRes.exam),
-              ownerId: accessRes.exam.ownerId || statusData.ownerId,
-            };
-          }
-          if (accessRes.status === 'not_published' || accessRes.status === 'not_started' || accessRes.status === 'expired') {
-            return {
-              status: accessRes.status,
-              exam: placeholderExam,
-              ownerId: statusData.ownerId,
-              message: accessRes.error,
-            };
-          }
-        }
-        return {
-          status: 'password_required',
-          exam: placeholderExam,
-          ownerId: statusData.ownerId,
-          message: `Bài thi "${placeholderExam.title}" được bảo vệ bằng mật khẩu. Vui lòng nhập mật khẩu đề thi do giáo viên cung cấp.`,
-        };
-      }
-
-      const publicSnap = await getDoc(doc(db, 'publicExams', code));
-      if (!publicSnap.exists()) {
-        return {
-          status: 'not_found',
-          message: `Không tìm thấy nội dung bài thi cho mã "${recordExamCode}".`,
-        };
-      }
-
-      const pubData = publicSnap.data() as Exam & { ownerId?: string };
-      return {
-        status: 'found',
-        exam: sanitizeExamForStudent({
-          ...pubData,
-          maxAttempts: normalizeMaxAttempts(pubData.maxAttempts ?? statusData.maxAttempts),
-        }),
-        ownerId: pubData.ownerId || statusData.ownerId,
-      };
-    } catch (error) {
-      console.warn('Cloud exam lookup error for code', code, error);
-      const classified = classifyFirestoreError(error);
-      lastNonNotFoundFailure = {
-        status: classified.status,
-        message: classified.message,
-      };
+  if (!options?.forceRefresh && (normalized || compact)) {
+    const cached = getCachedValue<CloudExamLookupResult>(cacheKey);
+    if (cached) {
+      const validated = revalidateCachedExamLookup(cached);
+      if (validated) return validated;
     }
   }
 
-  if (lastNonNotFoundFailure) {
-    return lastNonNotFoundFailure;
-  }
+  const existingInFlight = inFlightExamLookups.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
 
-  return { status: 'not_found' };
+  const task = (async (): Promise<CloudExamLookupResult> => {
+    let lastNonNotFoundFailure: CloudExamLookupResult | null = null;
+
+    for (const code of candidateCodes) {
+      if (!/^[A-Z0-9-]+$/.test(code) || code.length < 2 || code.length > 32) continue;
+      try {
+        const statusSnap = await getDoc(doc(db, 'examStatus', code));
+        if (!statusSnap.exists()) continue;
+
+        const statusData = statusSnap.data() as {
+          examCode?: string;
+          publicCode?: string;
+          examId?: string;
+          title?: string;
+          grade?: Exam['grade'];
+          durationMinutes?: number;
+          totalQuestions?: number;
+          totalScore?: number;
+          isPublished?: boolean;
+          openAt?: string;
+          closeAt?: string;
+          requiresPassword?: boolean;
+          allowAnswerReview?: boolean;
+          answerReviewMinScore?: number;
+          answerReviewEnabledAt?: string | null;
+          showScoreAfterSubmit?: boolean;
+          showSolutionsAfterSubmit?: boolean;
+          maxAttempts?: number;
+          authorName?: string;
+          ownerId?: string;
+        };
+
+        const recordExamCode = normalizeExamCode(statusData.examCode || code);
+        if (recordExamCode !== code && normalizeExamCodeCompact(recordExamCode) !== normalizeExamCodeCompact(code)) {
+          continue;
+        }
+
+        const resolvedPublicCode = normalizePublicExamCode(statusData.publicCode);
+        const placeholderExam: Exam = {
+          id: statusData.examId || code,
+          code: recordExamCode,
+          ...(resolvedPublicCode ? { publicCode: resolvedPublicCode } : {}),
+          title: statusData.title || `Bài thi ${recordExamCode}`,
+          grade: statusData.grade || '12',
+          durationMinutes: statusData.durationMinutes || 45,
+          totalQuestions: statusData.totalQuestions || 0,
+          totalScore: statusData.totalScore || 10.0,
+          questions: [],
+          rules: {
+            part1ScorePerQuestion: 0.25,
+            part2GradingModel: 'standard_moet',
+            part3ScorePerQuestion: 0.25,
+            totalTargetScore: 10.0,
+          },
+          shuffleQuestions: false,
+          shuffleOptions: false,
+          isPublished: !!statusData.isPublished,
+          openAt: statusData.openAt,
+          closeAt: statusData.closeAt,
+          maxAttempts: normalizeMaxAttempts(statusData.maxAttempts),
+          showScoreAfterSubmit:
+            typeof statusData.showScoreAfterSubmit === 'boolean' ? statusData.showScoreAfterSubmit : true,
+          showAnswersAfterSubmit:
+            typeof statusData.allowAnswerReview === 'boolean' ? statusData.allowAnswerReview : false,
+          showSolutionsAfterSubmit: !!statusData.showSolutionsAfterSubmit,
+          allowReviewLater: false,
+          requiresPassword: !!statusData.requiresPassword,
+          ...(typeof statusData.allowAnswerReview === 'boolean'
+            ? { allowAnswerReview: statusData.allowAnswerReview }
+            : {}),
+          ...(typeof statusData.answerReviewMinScore === 'number'
+            ? { answerReviewMinScore: statusData.answerReviewMinScore }
+            : {}),
+          ...(statusData.answerReviewEnabledAt !== undefined
+            ? { answerReviewEnabledAt: statusData.answerReviewEnabledAt }
+            : {}),
+          authorId: '',
+          authorName: statusData.authorName || 'Giáo viên',
+          createdAt: '',
+          updatedAt: '',
+        };
+
+        if (!statusData.isPublished) {
+          return {
+            status: 'not_published',
+            exam: placeholderExam,
+            ownerId: statusData.ownerId,
+            message: `Bài thi "${placeholderExam.title}" (Mã: ${placeholderExam.code}) hiện đang ở trạng thái Bản nháp hoặc đã được giáo viên đóng phòng thi.`,
+          };
+        }
+
+        const now = new Date();
+        if (statusData.openAt) {
+          const openTime = new Date(statusData.openAt);
+          if (!isNaN(openTime.getTime()) && now < openTime) {
+            const notStartedRes: CloudExamLookupResult = {
+              status: 'not_started',
+              exam: placeholderExam,
+              ownerId: statusData.ownerId,
+              message: `Bài thi chưa đến giờ mở phòng. Thời gian bắt đầu: ${openTime.toLocaleString('vi-VN')}`,
+            };
+            setCachedValue(cacheKey, notStartedRes, Math.min(EXAM_LOOKUP_CACHE_TTL_MS, 5 * 60 * 1000));
+            return notStartedRes;
+          }
+        }
+
+        if (statusData.closeAt) {
+          const closeTime = new Date(statusData.closeAt);
+          if (!isNaN(closeTime.getTime()) && now > closeTime) {
+            const expiredRes: CloudExamLookupResult = {
+              status: 'expired',
+              exam: placeholderExam,
+              ownerId: statusData.ownerId,
+              message: `Bài thi đã hết thời hạn tham gia lúc: ${closeTime.toLocaleString('vi-VN')}`,
+            };
+            setCachedValue(cacheKey, expiredRes, EXAM_LOOKUP_CACHE_TTL_MS);
+            return expiredRes;
+          }
+        }
+
+        // If exam is password-protected, NEVER fetch publicExams/{code} directly before unlock!
+        if (statusData.requiresPassword === true) {
+          if (auth?.currentUser) {
+            const { accessExamQuestionsOnServer } = await import('./examSecurityApi');
+            const accessRes = await accessExamQuestionsOnServer(recordExamCode);
+            if (accessRes.authorized && accessRes.exam) {
+              const unlockedRes: CloudExamLookupResult = {
+                status: 'found',
+                exam: sanitizeExamForStudent(accessRes.exam),
+                ownerId: accessRes.exam.ownerId || statusData.ownerId,
+              };
+              setCachedValue(cacheKey, unlockedRes, EXAM_LOOKUP_CACHE_TTL_MS);
+              return unlockedRes;
+            }
+            if (accessRes.status === 'not_published' || accessRes.status === 'not_started' || accessRes.status === 'expired') {
+              return {
+                status: accessRes.status,
+                exam: placeholderExam,
+                ownerId: statusData.ownerId,
+                message: accessRes.error,
+              };
+            }
+          }
+          return {
+            status: 'password_required',
+            exam: placeholderExam,
+            ownerId: statusData.ownerId,
+            message: `Bài thi "${placeholderExam.title}" được bảo vệ bằng mật khẩu. Vui lòng nhập mật khẩu đề thi do giáo viên cung cấp.`,
+          };
+        }
+
+        const publicSnap = await getDoc(doc(db, 'publicExams', code));
+        if (!publicSnap.exists()) {
+          return {
+            status: 'not_found',
+            message: `Không tìm thấy nội dung bài thi cho mã "${recordExamCode}".`,
+          };
+        }
+
+        const pubData = publicSnap.data() as Exam & { ownerId?: string };
+        const foundRes: CloudExamLookupResult = {
+          status: 'found',
+          exam: sanitizeExamForStudent({
+            ...pubData,
+            maxAttempts: normalizeMaxAttempts(pubData.maxAttempts ?? statusData.maxAttempts),
+          }),
+          ownerId: pubData.ownerId || statusData.ownerId,
+        };
+        setCachedValue(cacheKey, foundRes, EXAM_LOOKUP_CACHE_TTL_MS);
+        return foundRes;
+      } catch (error) {
+        console.warn('Cloud exam lookup error for code', code, error);
+        const classified = classifyFirestoreError(error);
+        lastNonNotFoundFailure = {
+          status: classified.status,
+          message: classified.message,
+        };
+      }
+    }
+
+    if (lastNonNotFoundFailure) {
+      return lastNonNotFoundFailure;
+    }
+
+    return { status: 'not_found' };
+  })().finally(() => {
+    inFlightExamLookups.delete(cacheKey);
+  });
+
+  inFlightExamLookups.set(cacheKey, task);
+  return task;
 }
 
 export async function fetchPublicExamByPublicCode(
-  rawPublicCode: string
+  rawPublicCode: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<CloudExamLookupResult> {
   if (firebaseInitError) {
     return {
@@ -1276,76 +1422,107 @@ export async function fetchPublicExamByPublicCode(
     };
   }
 
-  try {
-    const linkSnap = await getDoc(doc(db, 'examLinks', cleanPublicCode));
-    if (!linkSnap.exists()) {
-      // Fallback: when an exam was created with unified 6-char code during server fallback,
-      // examStatus/{code} and publicExams/{code} still hold the exam directly.
-      const directRes = await fetchPublicExamFromFirestore(cleanPublicCode);
-      if (directRes.status !== 'not_found') {
+  const authScope = auth?.currentUser?.uid || 'guest';
+  const cacheKey = `exam_lookup:pub:${cleanPublicCode}:${authScope}`;
+
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<CloudExamLookupResult>(cacheKey);
+    if (cached) {
+      const validated = revalidateCachedExamLookup(cached);
+      if (validated) return validated;
+    }
+  }
+
+  const existingInFlight = inFlightExamLookups.get(cacheKey);
+  if (existingInFlight) return existingInFlight;
+
+  const task = (async (): Promise<CloudExamLookupResult> => {
+    try {
+      const linkSnap = await getDoc(doc(db, 'examLinks', cleanPublicCode));
+      if (!linkSnap.exists()) {
+        // Fallback: when an exam was created with unified 6-char code during server fallback,
+        // examStatus/{code} and publicExams/{code} still hold the exam directly.
+        const directRes = await fetchPublicExamFromFirestore(cleanPublicCode, options);
+        if (directRes.status !== 'not_found') {
+          const result: CloudExamLookupResult = {
+            ...directRes,
+            exam: directRes.exam ? { ...directRes.exam, publicCode: cleanPublicCode } : undefined,
+          };
+          if (result.status === 'found' || result.status === 'expired') {
+            setCachedValue(cacheKey, result, EXAM_LOOKUP_CACHE_TTL_MS);
+          }
+          return result;
+        }
         return {
-          ...directRes,
-          exam: directRes.exam ? { ...directRes.exam, publicCode: cleanPublicCode } : undefined,
+          status: 'not_found',
+          message: 'Đường dẫn đề thi không hợp lệ hoặc không tồn tại',
         };
       }
-      return {
-        status: 'not_found',
-        message: 'Đường dẫn đề thi không hợp lệ hoặc không tồn tại',
+
+      const linkData = linkSnap.data() as {
+        examId?: string;
+        examCode?: string;
+        ownerId?: string;
+        isActive?: boolean;
       };
-    }
 
-    const linkData = linkSnap.data() as {
-      examId?: string;
-      examCode?: string;
-      ownerId?: string;
-      isActive?: boolean;
-    };
+      if (linkData.isActive === false) {
+        return {
+          status: 'not_published',
+          ownerId: linkData.ownerId,
+          message: 'Đề thi hiện không còn khả dụng',
+        };
+      }
 
-    if (linkData.isActive === false) {
-      return {
-        status: 'not_published',
-        ownerId: linkData.ownerId,
-        message: 'Đề thi hiện không còn khả dụng',
-      };
-    }
+      const targetExamCode = normalizeExamCode(linkData.examCode || '');
+      if (!targetExamCode) {
+        return {
+          status: 'not_found',
+          message: 'Đường dẫn đề thi không hợp lệ hoặc không tồn tại',
+        };
+      }
 
-    const targetExamCode = normalizeExamCode(linkData.examCode || '');
-    if (!targetExamCode) {
-      return {
-        status: 'not_found',
-        message: 'Đường dẫn đề thi không hợp lệ hoặc không tồn tại',
-      };
-    }
+      const res = await fetchPublicExamFromFirestore(targetExamCode, options);
+      if (res.status === 'not_found') {
+        return {
+          status: 'not_found',
+          message: 'Đề thi đã bị xóa hoặc không còn khả dụng.',
+        };
+      }
 
-    const res = await fetchPublicExamFromFirestore(targetExamCode);
-    if (res.status === 'not_found') {
-      return {
-        status: 'not_found',
-        message: 'Đề thi đã bị xóa hoặc không còn khả dụng.',
-      };
-    }
+      if (res.status === 'not_published') {
+        return {
+          ...res,
+          exam: res.exam ? { ...res.exam, publicCode: cleanPublicCode } : undefined,
+          status: 'not_published',
+          message: 'Đề thi hiện không còn khả dụng',
+        };
+      }
 
-    if (res.status === 'not_published') {
-      return {
+      const finalResult: CloudExamLookupResult = {
         ...res,
         exam: res.exam ? { ...res.exam, publicCode: cleanPublicCode } : undefined,
-        status: 'not_published',
-        message: 'Đề thi hiện không còn khả dụng',
+      };
+      if (finalResult.status === 'found' || finalResult.status === 'expired') {
+        setCachedValue(cacheKey, finalResult, EXAM_LOOKUP_CACHE_TTL_MS);
+      } else if (finalResult.status === 'not_started') {
+        setCachedValue(cacheKey, finalResult, Math.min(EXAM_LOOKUP_CACHE_TTL_MS, 5 * 60 * 1000));
+      }
+      return finalResult;
+    } catch (error) {
+      console.warn('Cloud exam lookup error for publicCode', cleanPublicCode, error);
+      const classified = classifyFirestoreError(error);
+      return {
+        status: classified.status,
+        message: classified.message,
       };
     }
+  })().finally(() => {
+    inFlightExamLookups.delete(cacheKey);
+  });
 
-    return {
-      ...res,
-      exam: res.exam ? { ...res.exam, publicCode: cleanPublicCode } : undefined,
-    };
-  } catch (error) {
-    console.warn('Cloud exam lookup error for publicCode', cleanPublicCode, error);
-    const classified = classifyFirestoreError(error);
-    return {
-      status: classified.status,
-      message: classified.message,
-    };
-  }
+  inFlightExamLookups.set(cacheKey, task);
+  return task;
 }
 
 export async function fetchAllowedAnswerKeysAfterSubmit(
@@ -1423,6 +1600,8 @@ export async function saveSubmissionToFirestore(
 
   try {
     await setDoc(doc(db, 'submissions', safeSubId), payload);
+    invalidateCacheByPrefix('student_ws:');
+    invalidateCacheByPrefix('teacher_ws:');
     return true;
   } catch (error) {
     console.warn('Could not persist submission to Firestore:', error);
@@ -1443,6 +1622,7 @@ export async function saveSubmissionSnapshotToFirestore(
   });
   try {
     await setDoc(doc(db, 'submissionSnapshots', safeSubId), payload);
+    setCachedValue(`sub_snapshot:${safeSubId}`, snapshot, EXAM_LOOKUP_CACHE_TTL_MS);
     return true;
   } catch (error) {
     console.warn('Could not persist submissionSnapshot to Firestore:', error);
@@ -1455,10 +1635,15 @@ export async function fetchSubmissionSnapshotFromFirestore(
 ): Promise<SubmissionSnapshotRecord | null> {
   if (firebaseInitError || !submissionId) return null;
   const safeSubId = submissionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cacheKey = `sub_snapshot:${safeSubId}`;
+  const cached = getCachedValue<SubmissionSnapshotRecord>(cacheKey);
+  if (cached) return cached;
   try {
     const snap = await getDoc(doc(db, 'submissionSnapshots', safeSubId));
     if (!snap.exists()) return null;
-    return snap.data() as SubmissionSnapshotRecord;
+    const record = snap.data() as SubmissionSnapshotRecord;
+    setCachedValue(cacheKey, record, EXAM_LOOKUP_CACHE_TTL_MS);
+    return record;
   } catch (error) {
     console.warn('Could not fetch submissionSnapshot from Firestore:', error);
     return null;
@@ -1470,7 +1655,11 @@ export async function fetchStudentSubmissionsFromFirestore(
 ): Promise<StudentSubmission[]> {
   if (firebaseInitError || !studentUid) return [];
   try {
-    const q = query(collection(db, 'submissions'), where('studentId', '==', studentUid));
+    const q = query(
+      collection(db, 'submissions'),
+      where('studentId', '==', studentUid),
+      limit(SUBMISSIONS_QUERY_LIMIT)
+    );
     const snap = await getDocs(q);
     return snap.docs
       .map((d) => {

@@ -2,7 +2,6 @@ import {
   collection,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   query,
   where,
@@ -42,9 +41,16 @@ import {
   OperationType,
   stripUndefinedDeep,
 } from './firebase';
+import {
+  EXAM_LOOKUP_CACHE_TTL_MS,
+  getCachedValue,
+  invalidateCacheByPrefix,
+  removeCachedValue,
+  setCachedValue,
+} from '../utils/firestoreCache';
 
 const CURRICULUM_CONFIG_DOC_ID = 'global';
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = EXAM_LOOKUP_CACHE_TTL_MS; // 20 minutes
 
 interface CachedSubjectLessons {
   fetchedAt: number;
@@ -94,9 +100,11 @@ export function generateLessonId(
 export function invalidateCurriculumCache(subjectId?: string): void {
   if (subjectId) {
     subjectLessonsCache.delete(subjectId);
+    removeCachedValue(`curriculum_lessons:${subjectId}`);
   } else {
     subjectLessonsCache.clear();
     cachedConfig = null;
+    invalidateCacheByPrefix('curriculum_');
   }
 }
 
@@ -197,10 +205,19 @@ export async function fetchCurriculumConfigFromFirestore(
   if (!forceRefresh && cachedConfig && Date.now() - cachedConfig.fetchedAt < CACHE_TTL_MS) {
     return cachedConfig.value;
   }
+  const sessionKey = 'curriculum_config:global';
+  if (!forceRefresh) {
+    const sessionHit = getCachedValue<{ value: CurriculumConfig | null }>(sessionKey);
+    if (sessionHit) {
+      cachedConfig = { fetchedAt: Date.now(), value: sessionHit.value };
+      return sessionHit.value;
+    }
+  }
   try {
     const snap = await getDoc(doc(db, 'curriculumConfig', CURRICULUM_CONFIG_DOC_ID));
     const value = snap.exists() ? (snap.data() as CurriculumConfig) : null;
     cachedConfig = { fetchedAt: Date.now(), value };
+    setCachedValue(sessionKey, { value }, CACHE_TTL_MS);
     return value;
   } catch (error) {
     console.warn('[HQTest Curriculum] Could not fetch curriculumConfig:', error);
@@ -258,11 +275,20 @@ export async function fetchCurriculumLessonsBySubjectGrade(
   }
 
   const cached = subjectLessonsCache.get(subjectId);
-  let allForSubject: CurriculumLesson[];
+  const sessionKey = `curriculum_lessons:${subjectId}`;
+  let allForSubject: CurriculumLesson[] | null = null;
 
   if (!options?.forceRefresh && cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
     allForSubject = cached.lessons;
-  } else {
+  } else if (!options?.forceRefresh) {
+    const sessionHit = getCachedValue<CurriculumLesson[]>(sessionKey);
+    if (sessionHit) {
+      subjectLessonsCache.set(subjectId, { fetchedAt: Date.now(), lessons: sessionHit });
+      allForSubject = sessionHit;
+    }
+  }
+
+  if (!allForSubject) {
     try {
       // Single-field where query avoids missing composite index errors in Firestore
       const snap = await getDocs(
@@ -280,6 +306,7 @@ export async function fetchCurriculumLessonsBySubjectGrade(
         })
       );
       subjectLessonsCache.set(subjectId, { fetchedAt: Date.now(), lessons: allForSubject });
+      setCachedValue(sessionKey, allForSubject, CACHE_TTL_MS);
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'curriculumLessons');
     }
@@ -411,7 +438,7 @@ export async function saveCurriculumLessonToFirestore(
   const ref = doc(db, 'curriculumLessons', normalized.id);
 
   try {
-    const existing = await getDocFromServer(ref).catch(() => getDoc(ref).catch(() => null));
+    const existing = await getDoc(ref).catch(() => null);
     const existingData = existing?.exists() ? existing.data() : null;
     const payload = stripUndefinedDeep({
       ...normalized,

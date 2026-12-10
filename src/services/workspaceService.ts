@@ -2,10 +2,10 @@ import {
   collection,
   doc,
   getDoc,
-  getDocFromServer,
   getDocs,
   query,
   where,
+  limit,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -56,6 +56,13 @@ import {
 } from './hubService';
 import { generateExamCode6, normalizeExamCode } from '../utils/urlHelper';
 import { normalizeFolderId, normalizeParentId } from '../utils/folderTree';
+import {
+  DIRECTORY_CACHE_TTL_MS,
+  WORKSPACE_CACHE_TTL_MS,
+  getCachedValue,
+  invalidateCacheByPrefix,
+  setCachedValue,
+} from '../utils/firestoreCache';
 
 export interface TeacherWorkspaceData {
   questions: Question[];
@@ -85,10 +92,15 @@ function safeDocId(raw: string): string {
 // TEACHER ISOLATED WORKSPACE OPERATIONS (ownerId == uid)
 // ============================================================================
 
+const WORKSPACE_COLLECTION_LIMIT = 1000;
+const WORKSPACE_SUBMISSIONS_LIMIT = 500;
+const inFlightTeacherWorkspaces = new Map<string, Promise<TeacherWorkspaceData>>();
+const inFlightStudentWorkspaces = new Map<string, Promise<StudentWorkspaceData>>();
+
 export async function fetchTeacherWorkspaceFromFirestore(
   uid: string,
   teacherEmail?: string,
-  options?: { isAdmin?: boolean }
+  options?: { isAdmin?: boolean; forceRefresh?: boolean }
 ): Promise<TeacherWorkspaceData> {
   if (firebaseInitError || !uid) {
     return {
@@ -103,23 +115,45 @@ export async function fetchTeacherWorkspaceFromFirestore(
     };
   }
 
-  const fetchSubsPromise = options?.isAdmin
-    ? getDocs(collection(db, 'submissions')).catch(() =>
-        getDocs(query(collection(db, 'submissions'), where('ownerId', '==', uid)))
-      )
-    : getDocs(query(collection(db, 'submissions'), where('ownerId', '==', uid)));
+  const scopeKey = `teacher_ws:${uid}:${options?.isAdmin ? 'admin' : 'std'}`;
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<TeacherWorkspaceData>(scopeKey);
+    if (cached) return cached;
+  }
 
-  const [qSnap, fSnap, eSnap, sSnap, cSnap, enSnap, uSnap, subSnap, hubClasses] = await Promise.all([
-    getDocs(query(collection(db, 'questions'), where('ownerId', '==', uid))),
-    getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid))),
-    getDocs(query(collection(db, 'exams'), where('ownerId', '==', uid))),
-    fetchSubsPromise,
-    getDocs(query(collection(db, 'classes'), where('ownerId', '==', uid))),
-    getDocs(query(collection(db, 'classEnrollments'), where('teacherId', '==', uid))),
-    getDocs(query(collection(db, 'uploadRecords'), where('ownerId', '==', uid))),
-    getDocs(query(collection(db, 'subjects'), where('ownerId', '==', uid))).catch(() => null),
-    fetchHubClassesByOwner(uid, teacherEmail).catch(() => [] as Classroom[]),
-  ]);
+  const inflight = inFlightTeacherWorkspaces.get(scopeKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<TeacherWorkspaceData> => {
+    const fetchSubsPromise = options?.isAdmin
+      ? getDocs(query(collection(db, 'submissions'), limit(WORKSPACE_SUBMISSIONS_LIMIT))).catch(() =>
+          getDocs(
+            query(
+              collection(db, 'submissions'),
+              where('ownerId', '==', uid),
+              limit(WORKSPACE_SUBMISSIONS_LIMIT)
+            )
+          )
+        )
+      : getDocs(
+          query(
+            collection(db, 'submissions'),
+            where('ownerId', '==', uid),
+            limit(WORKSPACE_SUBMISSIONS_LIMIT)
+          )
+        );
+
+    const [qSnap, fSnap, eSnap, sSnap, cSnap, enSnap, uSnap, subSnap, hubClasses] = await Promise.all([
+      getDocs(query(collection(db, 'questions'), where('ownerId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'exams'), where('ownerId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))),
+      fetchSubsPromise,
+      getDocs(query(collection(db, 'classes'), where('ownerId', '==', uid), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
+      getDocs(query(collection(db, 'classEnrollments'), where('teacherId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'uploadRecords'), where('ownerId', '==', uid), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
+      getDocs(query(collection(db, 'subjects'), where('ownerId', '==', uid), limit(200))).catch(() => null),
+      fetchHubClassesByOwner(uid, teacherEmail).catch(() => [] as Classroom[]),
+    ]);
 
   const submissions = sSnap.docs
     .map((d) => {
@@ -247,7 +281,7 @@ export async function fetchTeacherWorkspaceFromFirestore(
     ? subSnap.docs.map((d) => d.data() as SubjectItem)
     : [];
 
-  return {
+  const result: TeacherWorkspaceData = {
     questions,
     folders,
     subjects,
@@ -259,6 +293,14 @@ export async function fetchTeacherWorkspaceFromFirestore(
       .map((d) => d.data() as UploadRecord)
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()),
   };
+  setCachedValue(scopeKey, result, WORKSPACE_CACHE_TTL_MS);
+  return result;
+  })().finally(() => {
+    inFlightTeacherWorkspaces.delete(scopeKey);
+  });
+
+  inFlightTeacherWorkspaces.set(scopeKey, task);
+  return task;
 }
 
 export async function fetchFoldersByParentFromFirestore(
@@ -370,6 +412,7 @@ export async function saveQuestionToFirestore(q: Question, explicitOwnerId?: str
     const existing = await getDoc(ref).catch(() => null);
     const payload = buildQuestionDocPayload(q, ownerId, existing?.exists() ? existing.data()?.serverCreatedAt : undefined);
     await setDoc(ref, payload);
+    invalidateCacheByPrefix(`teacher_ws:${ownerId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `questions/${safeId}`);
   }
@@ -394,6 +437,7 @@ export async function saveQuestionsBatchToFirestore(
       });
       await batch.commit();
     }
+    invalidateCacheByPrefix(`teacher_ws:${ownerId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, 'questions');
   }
@@ -494,6 +538,8 @@ export async function deleteQuestionFromFirestore(questionId: string): Promise<v
   const safeId = safeDocId(questionId);
   try {
     await deleteDoc(doc(db, 'questions', safeId));
+    invalidateCacheByPrefix('teacher_ws:');
+    invalidateCacheByPrefix('city_questions:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `questions/${safeId}`);
   }
@@ -510,6 +556,8 @@ export async function deleteQuestionsBatchFromFirestore(questionIds: string[]): 
       });
       await batch.commit();
     }
+    invalidateCacheByPrefix('teacher_ws:');
+    invalidateCacheByPrefix('city_questions:');
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, 'questions');
   }
@@ -594,7 +642,7 @@ export async function saveFolderToFirestore(folder: Folder, explicitOwnerId?: st
   const safeId = safeDocId(folder.id);
   const ref = doc(db, 'folders', safeId);
   try {
-    const existing = await getDocFromServer(ref).catch(() => getDoc(ref).catch(() => null));
+    const existing = await getDoc(ref).catch(() => null);
     const existingData = existing?.exists() ? existing.data() : null;
     const normalizedParent = normalizeParentId(folder.parentId);
     const nowIso = new Date().toISOString();
@@ -617,10 +665,12 @@ export async function saveFolderToFirestore(folder: Folder, explicitOwnerId?: st
         serverUpdatedAt: serverTimestamp(),
       });
       await updateDoc(ref, updatePayload);
+      invalidateCacheByPrefix(`teacher_ws:${ownerId}`);
       return;
     }
 
     await setDoc(ref, buildFolderDocPayload(folder, ownerId, undefined, actorUid));
+    invalidateCacheByPrefix(`teacher_ws:${ownerId}`);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `folders/${safeId}`);
   }
@@ -907,7 +957,8 @@ export async function removeStudentEnrollmentFromFirestore(
 
 export async function fetchStudentWorkspaceFromFirestore(
   uid: string,
-  studentEmail?: string
+  studentEmail?: string,
+  options?: { forceRefresh?: boolean }
 ): Promise<StudentWorkspaceData> {
   if (firebaseInitError || !uid) {
     return {
@@ -919,21 +970,31 @@ export async function fetchStudentWorkspaceFromFirestore(
     };
   }
 
-  const normalizedEmail = normalizeHubEmail(studentEmail);
-  let hubLinkMatch: HubStudentLinkMatch | undefined;
-  if (normalizedEmail) {
-    hubLinkMatch = await syncAndLinkStudentWithHubByEmail({
-      uid,
-      email: normalizedEmail,
-      updateHqTestUserDoc: true,
-    }).catch(() => undefined);
+  const cacheKey = `student_ws:${uid}`;
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<StudentWorkspaceData>(cacheKey);
+    if (cached) return cached;
   }
 
-  const [enSnap, subSnap, hubProfiles] = await Promise.all([
-    getDocs(query(collection(db, 'classEnrollments'), where('studentId', '==', uid))),
-    getDocs(query(collection(db, 'submissions'), where('studentId', '==', uid))),
-    fetchStudentHubProfilesByUid(uid, normalizedEmail).catch(() => [] as HubLearningProfile[]),
-  ]);
+  const inflight = inFlightStudentWorkspaces.get(cacheKey);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<StudentWorkspaceData> => {
+    const normalizedEmail = normalizeHubEmail(studentEmail);
+    let hubLinkMatch: HubStudentLinkMatch | undefined;
+    if (normalizedEmail) {
+      hubLinkMatch = await syncAndLinkStudentWithHubByEmail({
+        uid,
+        email: normalizedEmail,
+        updateHqTestUserDoc: true,
+      }).catch(() => undefined);
+    }
+
+    const [enSnap, subSnap, hubProfiles] = await Promise.all([
+      getDocs(query(collection(db, 'classEnrollments'), where('studentId', '==', uid), limit(200))),
+      getDocs(query(collection(db, 'submissions'), where('studentId', '==', uid), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
+      fetchStudentHubProfilesByUid(uid, normalizedEmail).catch(() => [] as HubLearningProfile[]),
+    ]);
 
   const localEnrollments = enSnap.docs.map((d) => ({
     ...(d.data() as ClassEnrollment),
@@ -1088,7 +1149,7 @@ export async function fetchStudentWorkspaceFromFirestore(
     })
   );
 
-  return {
+  const result: StudentWorkspaceData = {
     enrollments,
     classLookups,
     assignedExams,
@@ -1096,16 +1157,29 @@ export async function fetchStudentWorkspaceFromFirestore(
     hubProfiles,
     hubLinkMatch,
   };
+  setCachedValue(cacheKey, result, WORKSPACE_CACHE_TTL_MS);
+  return result;
+  })().finally(() => {
+    inFlightStudentWorkspaces.delete(cacheKey);
+  });
+
+  inFlightStudentWorkspaces.set(cacheKey, task);
+  return task;
 }
 
 // ============================================================================
 // ADMIN USER MANAGEMENT & LEGACY DATA ALLOCATION
 // ============================================================================
 
-export async function fetchAllUsersForAdmin(): Promise<User[]> {
+export async function fetchAllUsersForAdmin(options?: { forceRefresh?: boolean }): Promise<User[]> {
   if (firebaseInitError || !auth.currentUser) return [];
-  const snap = await getDocs(collection(db, 'users'));
-  return snap.docs
+  const cacheKey = 'admin_users:all';
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<User[]>(cacheKey);
+    if (cached) return cached;
+  }
+  const snap = await getDocs(query(collection(db, 'users'), limit(1000)));
+  const users = snap.docs
     .map((d) => {
       const raw = d.data() as Record<string, unknown>;
       const role = (raw.role as UserRole) || 'student';
@@ -1156,6 +1230,8 @@ export async function fetchAllUsersForAdmin(): Promise<User[]> {
       } satisfies User;
     })
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  setCachedValue(cacheKey, users, DIRECTORY_CACHE_TTL_MS);
+  return users;
 }
 
 export async function updateUserAccountByAdmin(
@@ -1302,6 +1378,7 @@ export async function updateUserAccountByAdmin(
     console.warn('[HQTest Workspace] Could not mirror user update to teachers/{uid} or dbHub:', err);
   }
 
+  invalidateCacheByPrefix('admin_users:');
   return { hubMatch };
 }
 
@@ -1402,6 +1479,7 @@ export async function reviewExamCityShareByAdmin(
 
   try {
     await updateDoc(ref, patch);
+    invalidateCacheByPrefix('city_exams:');
   } catch (err) {
     const existing = await getDoc(ref).catch(() => null);
     if (existing?.exists() && !existing.data()?.serverCreatedAt) {
@@ -1409,6 +1487,7 @@ export async function reviewExamCityShareByAdmin(
         ...patch,
         serverCreatedAt: serverTimestamp(),
       });
+      invalidateCacheByPrefix('city_exams:');
       return;
     }
     handleFirestoreError(err, OperationType.UPDATE, `exams/${safeId}`);
@@ -1417,16 +1496,23 @@ export async function reviewExamCityShareByAdmin(
 
 export async function fetchCitySharedQuestions(options?: {
   isSuperAdmin?: boolean;
+  forceRefresh?: boolean;
 }): Promise<Question[]> {
   if (firebaseInitError || !auth.currentUser) return [];
   const isSuperAdmin = Boolean(options?.isSuperAdmin);
+  const cacheKey = `city_questions:${isSuperAdmin ? 'admin' : 'pub'}`;
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<Question[]>(cacheKey);
+    if (cached) return cached;
+  }
   try {
     const qRef = isSuperAdmin
-      ? query(collection(db, 'questions'), where('isSharedCity', '==', true))
+      ? query(collection(db, 'questions'), where('isSharedCity', '==', true), limit(WORKSPACE_COLLECTION_LIMIT))
       : query(
           collection(db, 'questions'),
           where('isSharedCity', '==', true),
-          where('cityStatus', '==', 'approved')
+          where('cityStatus', '==', 'approved'),
+          limit(WORKSPACE_COLLECTION_LIMIT)
         );
     const snap = await getDocs(qRef);
     const statusWeight: Record<QuestionCityStatus, number> = {
@@ -1435,7 +1521,7 @@ export async function fetchCitySharedQuestions(options?: {
       rejected: 2,
     };
 
-    return snap.docs
+    const result = snap.docs
       .map((d) => {
         const raw = d.data() as Question;
         const normalizedGrade = normalizeQuestionGrade(raw.grade);
@@ -1465,6 +1551,8 @@ export async function fetchCitySharedQuestions(options?: {
           new Date(a.updatedAt || a.createdAt).getTime()
         );
       });
+    setCachedValue(cacheKey, result, DIRECTORY_CACHE_TTL_MS);
+    return result;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'questions');
     return [];
@@ -1489,6 +1577,7 @@ export async function reviewCityQuestionStatusByAdmin(
 
   try {
     await updateDoc(ref, patch);
+    invalidateCacheByPrefix('city_questions:');
   } catch (err) {
     const existing = await getDoc(ref).catch(() => null);
     if (existing?.exists() && !existing.data()?.serverCreatedAt) {
@@ -1496,6 +1585,7 @@ export async function reviewCityQuestionStatusByAdmin(
         ...patch,
         serverCreatedAt: serverTimestamp(),
       });
+      invalidateCacheByPrefix('city_questions:');
       return;
     }
     handleFirestoreError(err, OperationType.UPDATE, `questions/${safeId}`);
@@ -1532,6 +1622,7 @@ export async function bulkReviewCityQuestionsStatusByAdmin(
       }
     }
   }
+  invalidateCacheByPrefix('city_questions:');
 }
 
 export async function cloneCityQuestionToPersonalBank(
@@ -1568,12 +1659,17 @@ export async function cloneCityQuestionToPersonalBank(
   return cloned;
 }
 
-export async function fetchCityPublicExams(): Promise<Exam[]> {
+export async function fetchCityPublicExams(options?: { forceRefresh?: boolean }): Promise<Exam[]> {
   if (firebaseInitError || !auth.currentUser) return [];
+  const cacheKey = 'city_exams:pub';
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<Exam[]>(cacheKey);
+    if (cached) return cached;
+  }
   const snap = await getDocs(
-    query(collection(db, 'exams'), where('share_status', '==', 'city_public'))
+    query(collection(db, 'exams'), where('share_status', '==', 'city_public'), limit(WORKSPACE_SUBMISSIONS_LIMIT))
   );
-  return snap.docs
+  const result = snap.docs
     .map((d) => {
       const raw = d.data() as Exam;
       return {
@@ -1588,14 +1684,21 @@ export async function fetchCityPublicExams(): Promise<Exam[]> {
         new Date(b.cityApprovedAt || b.updatedAt || b.createdAt).getTime() -
         new Date(a.cityApprovedAt || a.updatedAt || a.createdAt).getTime()
     );
+  setCachedValue(cacheKey, result, DIRECTORY_CACHE_TTL_MS);
+  return result;
 }
 
-export async function fetchCityExamsForSuperAdmin(): Promise<Exam[]> {
+export async function fetchCityExamsForSuperAdmin(options?: { forceRefresh?: boolean }): Promise<Exam[]> {
   if (firebaseInitError || !auth.currentUser) return [];
+  const cacheKey = 'city_exams:admin';
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<Exam[]>(cacheKey);
+    if (cached) return cached;
+  }
   try {
     const [pendingSnap, publicSnap] = await Promise.all([
-      getDocs(query(collection(db, 'exams'), where('share_status', '==', 'pending_review'))),
-      getDocs(query(collection(db, 'exams'), where('share_status', '==', 'city_public'))),
+      getDocs(query(collection(db, 'exams'), where('share_status', '==', 'pending_review'), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
+      getDocs(query(collection(db, 'exams'), where('share_status', '==', 'city_public'), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
     ]);
 
     const mergedMap = new Map<string, Exam>();
@@ -1618,7 +1721,7 @@ export async function fetchCityExamsForSuperAdmin(): Promise<Exam[]> {
       });
     });
 
-    return Array.from(mergedMap.values()).sort((a, b) => {
+    const result = Array.from(mergedMap.values()).sort((a, b) => {
       // Pending exams surface first so Super Admin sees review queue immediately
       const aPending = a.share_status === 'pending_review' ? 1 : 0;
       const bPending = b.share_status === 'pending_review' ? 1 : 0;
@@ -1631,6 +1734,8 @@ export async function fetchCityExamsForSuperAdmin(): Promise<Exam[]> {
       ).getTime();
       return timeB - timeA;
     });
+    setCachedValue(cacheKey, result, DIRECTORY_CACHE_TTL_MS);
+    return result;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'exams');
     return [];
