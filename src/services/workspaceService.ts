@@ -63,6 +63,10 @@ import {
   invalidateCacheByPrefix,
   setCachedValue,
 } from '../utils/firestoreCache';
+import {
+  getCachedExamByCode,
+  saveExamToLocalStorageCache,
+} from '../utils/examLocalCache';
 
 export interface TeacherWorkspaceData {
   questions: Question[];
@@ -1054,6 +1058,45 @@ export async function fetchStudentWorkspaceFromFirestore(
   await Promise.all(
     Array.from(examToClassMap.entries()).map(async ([examCode, meta]) => {
       try {
+        // 1. Ưu tiên đọc từ localStorage (`hqtest_exam_${examId}`) -> 0 lượt Read Firestore
+        if (!options?.forceRefresh) {
+          const localCached = getCachedExamByCode(examCode, { authScope: uid });
+          if (localCached && localCached.exam.isPublished) {
+            assignedExams.push({
+              exam: localCached.exam,
+              classCode: meta.classCode,
+              className: meta.className,
+              ownerId: localCached.ownerId || meta.ownerId,
+            });
+            return;
+          }
+        }
+
+        // 2. Đọc trực tiếp 1 document `publicExams/{examCode}` duy nhất (1 Read thay vì 2 Reads)
+        try {
+          const pubSnap = await getDoc(doc(db, 'publicExams', examCode));
+          if (pubSnap.exists()) {
+            const pubExam = pubSnap.data() as Exam & { ownerId?: string };
+            if (pubExam.isPublished) {
+              const sanitized = sanitizeExamForStudent(pubExam);
+              const resolvedOwnerId = pubExam.ownerId || meta.ownerId;
+              saveExamToLocalStorageCache(sanitized, {
+                ownerId: resolvedOwnerId,
+                authScope: uid,
+              });
+              assignedExams.push({
+                exam: sanitized,
+                classCode: meta.classCode,
+                className: meta.className,
+                ownerId: resolvedOwnerId,
+              });
+            }
+          }
+          return;
+        } catch {
+          // Đề đang khóa mật khẩu (permission-denied trên publicExams) -> fallback đọc metadata từ examStatus
+        }
+
         const statusSnap = await getDoc(doc(db, 'examStatus', examCode));
         if (!statusSnap.exists()) return;
         const st = statusSnap.data() as {
@@ -1077,72 +1120,56 @@ export async function fetchStudentWorkspaceFromFirestore(
           authorName?: string;
           ownerId?: string;
         };
-        if (!st.isPublished) return;
+        if (!st.isPublished || !st.requiresPassword) return;
 
-        if (st.requiresPassword) {
-          const placeholderExam: Exam = {
-            id: st.examId || examCode,
-            code: normalizeExamCode(st.examCode || examCode),
-            title: st.title || `Bài thi ${examCode}`,
-            grade: st.grade || '12',
-            durationMinutes: st.durationMinutes || 45,
-            totalQuestions: st.totalQuestions || 0,
-            totalScore: st.totalScore || 10.0,
-            questions: [],
-            rules: {
-              part1ScorePerQuestion: 0.25,
-              part2GradingModel: 'standard_moet',
-              part3ScorePerQuestion: 0.25,
-              totalTargetScore: 10.0,
-            },
-            shuffleQuestions: false,
-            shuffleOptions: false,
-            isPublished: true,
-            openAt: st.openAt,
-            closeAt: st.closeAt,
-            maxAttempts: st.maxAttempts ?? 1,
-            showScoreAfterSubmit:
-              typeof st.showScoreAfterSubmit === 'boolean' ? st.showScoreAfterSubmit : true,
-            showAnswersAfterSubmit:
-              typeof st.allowAnswerReview === 'boolean' ? st.allowAnswerReview : false,
-            showSolutionsAfterSubmit: !!st.showSolutionsAfterSubmit,
-            allowReviewLater: false,
-            requiresPassword: true,
-            ...(typeof st.allowAnswerReview === 'boolean'
-              ? { allowAnswerReview: st.allowAnswerReview }
-              : {}),
-            ...(typeof st.answerReviewMinScore === 'number'
-              ? { answerReviewMinScore: st.answerReviewMinScore }
-              : {}),
-            ...(st.answerReviewEnabledAt !== undefined
-              ? { answerReviewEnabledAt: st.answerReviewEnabledAt }
-              : {}),
-            authorId: '',
-            authorName: st.authorName || 'Giáo viên',
-            createdAt: '',
-            updatedAt: '',
-          };
-          assignedExams.push({
-            exam: placeholderExam,
-            classCode: meta.classCode,
-            className: meta.className,
-            ownerId: st.ownerId || meta.ownerId,
-          });
-          return;
-        }
-
-        const pubSnap = await getDoc(doc(db, 'publicExams', examCode));
-        if (pubSnap.exists()) {
-          const pubExam = pubSnap.data() as Exam & { ownerId?: string };
-          if (pubExam.isPublished) {
-            assignedExams.push({
-              exam: sanitizeExamForStudent(pubExam),
-              classCode: meta.classCode,
-              className: meta.className,
-              ownerId: pubExam.ownerId || meta.ownerId,
-            });
-          }
-        }
+        const placeholderExam: Exam = {
+          id: st.examId || examCode,
+          code: normalizeExamCode(st.examCode || examCode),
+          title: st.title || `Bài thi ${examCode}`,
+          grade: st.grade || '12',
+          durationMinutes: st.durationMinutes || 45,
+          totalQuestions: st.totalQuestions || 0,
+          totalScore: st.totalScore || 10.0,
+          questions: [],
+          rules: {
+            part1ScorePerQuestion: 0.25,
+            part2GradingModel: 'standard_moet',
+            part3ScorePerQuestion: 0.25,
+            totalTargetScore: 10.0,
+          },
+          shuffleQuestions: false,
+          shuffleOptions: false,
+          isPublished: true,
+          openAt: st.openAt,
+          closeAt: st.closeAt,
+          maxAttempts: st.maxAttempts ?? 1,
+          showScoreAfterSubmit:
+            typeof st.showScoreAfterSubmit === 'boolean' ? st.showScoreAfterSubmit : true,
+          showAnswersAfterSubmit:
+            typeof st.allowAnswerReview === 'boolean' ? st.allowAnswerReview : false,
+          showSolutionsAfterSubmit: !!st.showSolutionsAfterSubmit,
+          allowReviewLater: false,
+          requiresPassword: true,
+          ...(typeof st.allowAnswerReview === 'boolean'
+            ? { allowAnswerReview: st.allowAnswerReview }
+            : {}),
+          ...(typeof st.answerReviewMinScore === 'number'
+            ? { answerReviewMinScore: st.answerReviewMinScore }
+            : {}),
+          ...(st.answerReviewEnabledAt !== undefined
+            ? { answerReviewEnabledAt: st.answerReviewEnabledAt }
+            : {}),
+          authorId: '',
+          authorName: st.authorName || 'Giáo viên',
+          createdAt: '',
+          updatedAt: '',
+        };
+        assignedExams.push({
+          exam: placeholderExam,
+          classCode: meta.classCode,
+          className: meta.className,
+          ownerId: st.ownerId || meta.ownerId,
+        });
       } catch {
         // unpublished or inaccessible exam -> safely ignored
       }

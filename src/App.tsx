@@ -98,6 +98,10 @@ import {
   getStudentExamAttemptSummary,
   normalizeMaxAttempts,
 } from './utils/examAttempts';
+import {
+  clearExamLocalStorageCache,
+  saveExamToLocalStorageCache,
+} from './utils/examLocalCache';
 import { useAuth } from './contexts/AuthContext';
 
 const PENDING_CLOUD_SUBMIT_STORAGE_KEY = 'hqtest_pending_cloud_submit_v1';
@@ -292,6 +296,9 @@ export default function App() {
     initialDirectEntry ? 'loading' : 'found'
   );
   const [directJoinMessage, setDirectJoinMessage] = useState<string | undefined>(undefined);
+  // Chặn gọi lặp lookup cùng 1 mã đề thi (tránh dư thừa Firestore Read khi effect/route kích hoạt lại)
+  const directLookupInFlightRef = useRef<string | null>(null);
+  const lastLoadedDirectExamKeyRef = useRef<string | null>(null);
 
   const activeUid = userProfile?.uid || userProfile?.id || '';
   const activeUserRole = userProfile?.role;
@@ -556,7 +563,11 @@ export default function App() {
   }, [activeUid]);
 
   const resolveDirectExamByCode = useCallback(
-    async (rawValue: string, kind: ExamUrlEntry['kind'] = 'examCode') => {
+    async (
+      rawValue: string,
+      kind: ExamUrlEntry['kind'] = 'examCode',
+      options?: { forceRefresh?: boolean }
+    ) => {
       const clean =
         kind === 'examCode'
           ? normalizeExamCode(rawValue)
@@ -564,6 +575,13 @@ export default function App() {
           ? normalizePublicExamCode(rawValue) || rawValue.trim().toUpperCase()
           : rawValue.trim();
       if (!clean) return;
+
+      const lookupKey = `${kind}:${clean}`;
+      // Tránh gọi trùng lặp nếu đề thi này đang tải hoặc đã tải thành công (trừ khi bấm thử tải lại)
+      if (!options?.forceRefresh) {
+        if (directLookupInFlightRef.current === lookupKey) return;
+        if (lastLoadedDirectExamKeyRef.current === lookupKey) return;
+      }
 
       if (typeof window !== 'undefined') {
         try {
@@ -584,6 +602,7 @@ export default function App() {
         }
       }
 
+      directLookupInFlightRef.current = lookupKey;
       setGuestExamMode(true);
       setDirectJoinEntryKind(kind);
       setDirectJoinCode(clean);
@@ -594,20 +613,28 @@ export default function App() {
       setActiveTab('exam_landing', { preserveUrl: true, skipGuard: true });
 
       try {
-        const res = await StorageService.checkExamStatusAsync(clean, kind);
+        const res = await StorageService.checkExamStatusAsync(clean, kind, {
+          forceRefresh: options?.forceRefresh,
+        });
         setDirectJoinStatus(res.status);
         setDirectJoinMessage(res.message);
         setDirectJoinExam(res.exam || null);
         setDirectJoinOwnerId(res.ownerId);
+        lastLoadedDirectExamKeyRef.current = res.status === 'found' && res.exam ? lookupKey : null;
       } catch (err) {
         console.error('[HQTest] Lỗi tải thông tin bài thi:', err);
         setDirectJoinStatus('unexpected_error');
         setDirectJoinMessage('Đã xảy ra lỗi không mong muốn khi tải thông tin bài thi. Vui lòng thử tải lại.');
         setDirectJoinExam(null);
         setDirectJoinOwnerId(undefined);
+        lastLoadedDirectExamKeyRef.current = null;
+      } finally {
+        if (directLookupInFlightRef.current === lookupKey) {
+          directLookupInFlightRef.current = null;
+        }
       }
     },
-    []
+    [setActiveTab]
   );
 
   useEffect(() => {
@@ -669,6 +696,8 @@ export default function App() {
       if (entry) {
         void resolveDirectExamFromUrl();
       } else {
+        directLookupInFlightRef.current = null;
+        lastLoadedDirectExamKeyRef.current = null;
         setDirectJoinExam(null);
         setDirectJoinCode('');
         setDirectJoinEntryKind('examCode');
@@ -799,6 +828,12 @@ export default function App() {
     };
     StorageService.addExam(scopedExam, activeUid);
     setExams(StorageService.getExams(activeUid));
+    // Xóa cache localStorage cũ của đề thi này để học sinh luôn nhận bản mới sau khi giáo viên lưu
+    clearExamLocalStorageCache({
+      examId: scopedExam.id,
+      examCode: scopedExam.code,
+      publicCode: scopedExam.publicCode,
+    });
     // Preserve & activate the exact folder where the exam was saved so user lands directly in that subfolder
     setCurrentFolderId(resolvedFolderId);
     setCreatorInitialFolderId(resolvedFolderId);
@@ -817,6 +852,12 @@ export default function App() {
     };
     StorageService.addExam(scopedExam, activeUid);
     setExams(StorageService.getExams(activeUid));
+    // Xóa cache đề thi khi giáo viên cập nhật đề
+    clearExamLocalStorageCache({
+      examId: scopedExam.id,
+      examCode: scopedExam.code,
+      publicCode: scopedExam.publicCode,
+    });
   };
 
   const handleSubmissionsRegraded = (regradedSubs: StudentSubmission[]) => {
@@ -1354,7 +1395,14 @@ export default function App() {
       }
     }
 
-    setActiveExamForTaking(sanitizeExamForStudent(exam));
+    const sanitizedExam = sanitizeExamForStudent(exam);
+    // Lưu đề thi vào localStorage (hqtest_exam_${examId}) để nếu học sinh lỡ F5 trong lúc làm bài sẽ lấy từ cache (0 Read)
+    saveExamToLocalStorageCache(sanitizedExam, {
+      ownerId: ownerId || exam.ownerId,
+      authScope: activeUid || 'guest',
+    });
+
+    setActiveExamForTaking(sanitizedExam);
     setActiveExamOwnerId(ownerId || exam.ownerId);
     setActiveStudentName(name);
     setActiveStudentClass(cls);
@@ -1528,6 +1576,15 @@ export default function App() {
     }
 
     if (!cloudSubmitFailed) {
+      // Nộp bài thành công: tự động xóa cache đề thi khỏi localStorage để giải phóng dung lượng và tránh giữ bản cũ
+      if (activeExamForTaking) {
+        clearExamLocalStorageCache({
+          examId: activeExamForTaking.id,
+          examCode: activeExamForTaking.code,
+          publicCode: activeExamForTaking.publicCode,
+        });
+      }
+      lastLoadedDirectExamKeyRef.current = null;
       if (activeUid) {
         StorageService.addSubmission(finalSubmission, activeUid);
         setSubmissions(StorageService.getSubmissions(undefined, activeUid));
@@ -1599,6 +1656,13 @@ export default function App() {
       if (serverRes.ok && serverRes.submission) {
         setSubmitSyncError(null);
         setPendingCloudSubmitPayload(null);
+        // Nộp lại thành công: xóa cache đề thi khỏi localStorage
+        clearExamLocalStorageCache({
+          examId: exam.id,
+          examCode: exam.code,
+          publicCode: exam.publicCode,
+        });
+        lastLoadedDirectExamKeyRef.current = null;
         try {
           if (typeof window !== 'undefined' && window.localStorage) {
             window.localStorage.removeItem(PENDING_CLOUD_SUBMIT_STORAGE_KEY);
@@ -1689,6 +1753,8 @@ export default function App() {
 
   const handleLogout = async () => {
     clearExamUrlParam();
+    directLookupInFlightRef.current = null;
+    lastLoadedDirectExamKeyRef.current = null;
     setGuestExamMode(false);
     setDirectJoinExam(null);
     setActiveExamForTaking(null);
@@ -1699,6 +1765,8 @@ export default function App() {
 
   const handleExitGuestModeToAuth = () => {
     clearExamUrlParam();
+    directLookupInFlightRef.current = null;
+    lastLoadedDirectExamKeyRef.current = null;
     setGuestExamMode(false);
     setDirectJoinExam(null);
     setActiveExamForTaking(null);
@@ -1707,6 +1775,8 @@ export default function App() {
 
   const resetToRoleHome = () => {
     clearExamUrlParam();
+    directLookupInFlightRef.current = null;
+    lastLoadedDirectExamKeyRef.current = null;
     setDirectJoinExam(null);
     setActiveExamForTaking(null);
     setReviewSubmission(null);
@@ -1844,7 +1914,13 @@ export default function App() {
               handleReviewSubmission(sub);
             }}
             onPasswordVerified={(unlockedExam) => {
-              setDirectJoinExam(unlockedExam);
+              const sanitizedUnlocked = sanitizeExamForStudent(unlockedExam);
+              // Lưu cache đề thi đã mở khóa bằng mật khẩu để F5 không cần tải lại từ Firestore
+              saveExamToLocalStorageCache(sanitizedUnlocked, {
+                ownerId: directJoinOwnerId || unlockedExam.ownerId,
+                authScope: activeUid || 'guest',
+              });
+              setDirectJoinExam(sanitizedUnlocked);
               setDirectJoinStatus('found');
               setDirectJoinMessage(undefined);
             }}
@@ -1861,7 +1937,11 @@ export default function App() {
               setGuestExamMode(false);
               setActiveTab('dashboard');
             }}
-            onRetryLookup={() => void resolveDirectExamByCode(directJoinCode, directJoinEntryKind)}
+            onRetryLookup={() =>
+              void resolveDirectExamByCode(directJoinCode, directJoinEntryKind, {
+                forceRefresh: true,
+              })
+            }
             onBackToHome={() => {
               if (isAuthenticatedSession && userProfile) {
                 resetToRoleHome();
@@ -1889,6 +1969,8 @@ export default function App() {
               maxAttempts={normalizeMaxAttempts(activeExamForTaking.maxAttempts)}
               onFinishExam={handleFinishExam}
               onExitWithoutSave={() => {
+                directLookupInFlightRef.current = null;
+                lastLoadedDirectExamKeyRef.current = null;
                 if (isAuthenticatedSession && userProfile) {
                   clearExamUrlParam();
                   setGuestExamMode(false);

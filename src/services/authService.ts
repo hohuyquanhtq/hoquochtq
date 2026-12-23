@@ -56,6 +56,7 @@ import {
   removeCachedValue,
   setCachedValue,
 } from '../utils/firestoreCache';
+import { clearAllExamLocalStorageCaches } from '../utils/examLocalCache';
 
 export {
   DEFAULT_SUPER_ADMIN_EMAILS,
@@ -1885,6 +1886,7 @@ export async function logoutAccount(): Promise<void> {
   invalidateCacheByPrefix('student_ws:');
   invalidateCacheByPrefix('admin_users:');
   invalidateCacheByPrefix('city_');
+  clearAllExamLocalStorageCaches();
   if (firebaseInitError) return;
   await signOut(auth);
 }

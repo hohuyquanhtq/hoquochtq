@@ -864,12 +864,14 @@ export const StorageService = {
   },
 
   /**
-   * Cross-device student-safe exam lookup: checks Firestore cloud projection first
-   * (with stripped answers/solutions), then falls back to built-in/local exams (also sanitized).
+   * Tra cứu đề thi an toàn cho học sinh (cross-device):
+   * Ưu tiên đọc từ localStorage cache (0 Read) -> 1 document duy nhất publicExams/{code} (1 Read),
+   * hỗ trợ forceRefresh khi học sinh bấm "Thử tải lại".
    */
   async checkExamStatusAsync(
     rawCode: string,
-    kind: 'publicCode' | 'examCode' | 'invalidPublicUrl' = 'examCode'
+    kind: 'publicCode' | 'examCode' | 'invalidPublicUrl' = 'examCode',
+    options?: { forceRefresh?: boolean }
   ): Promise<{
     exam?: Exam;
     ownerId?: string;
@@ -887,18 +889,22 @@ export const StorageService = {
 
     try {
       const normalizedRaw = normalizeExamCode(rawCode);
+      const fetchOpts = options?.forceRefresh ? { forceRefresh: true } : undefined;
       let cloudResult =
         kind === 'publicCode'
-          ? await fetchPublicExamByPublicCode(normalizePublicExamCode(rawCode) || rawCode)
-          : await fetchPublicExamFromFirestore(rawCode);
+          ? await fetchPublicExamByPublicCode(
+              normalizePublicExamCode(rawCode) || rawCode,
+              fetchOpts
+            )
+          : await fetchPublicExamFromFirestore(rawCode, fetchOpts);
 
-      // If student typed a 6-char short link code (e.g. H7K9P2 or 583921) in manual examCode lookup, fallback to examLinks
+      // Nếu học sinh nhập mã ngắn 6 ký tự vào ô mã đề thi thủ công thì fallback sang examLinks
       if (
         kind === 'examCode' &&
         cloudResult.status === 'not_found' &&
         isValidPublicExamCode(normalizedRaw)
       ) {
-        const publicLinkResult = await fetchPublicExamByPublicCode(normalizedRaw);
+        const publicLinkResult = await fetchPublicExamByPublicCode(normalizedRaw, fetchOpts);
         if (publicLinkResult.status !== 'not_found') {
           cloudResult = publicLinkResult;
         }

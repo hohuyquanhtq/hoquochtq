@@ -41,6 +41,11 @@ import {
   invalidateCacheByPrefix,
   setCachedValue,
 } from '../utils/firestoreCache';
+import {
+  clearExamLocalStorageCache,
+  getCachedExamByCode,
+  saveExamToLocalStorageCache,
+} from '../utils/examLocalCache';
 
 function cleanEnvStr(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -723,7 +728,12 @@ export async function syncExamToFirestore(
     typeof exam.openAt === 'string' && exam.openAt.trim() ? exam.openAt.trim().slice(0, 64) : undefined;
   const safeCloseAt =
     typeof exam.closeAt === 'string' && exam.closeAt.trim() ? exam.closeAt.trim().slice(0, 64) : undefined;
-  const safeQuestions = (exam.questions || []).slice(0, 200);
+  // Chuẩn hóa mảng câu hỏi nhúng trực tiếp trong 1 document duy nhất (giữ nguyên 3 phần + công thức KaTeX,
+  // loại bỏ trường tạm rawSourceText để giảm dung lượng document dưới giới hạn 1MB của Firestore)
+  const safeQuestions: Question[] = (exam.questions || []).slice(0, 200).map((q) => {
+    const { rawSourceText: _dropRaw, ...rest } = q;
+    return stripUndefinedDeep(rest) as Question;
+  });
   const safeDurationMinutes = Math.max(1, Math.min(600, Math.round(Number(exam.durationMinutes) || 45)));
   const safeTotalQuestions = Math.max(0, Math.min(200, safeQuestions.length));
   const safeTotalScore = Math.max(
@@ -923,6 +933,12 @@ export async function syncExamToFirestore(
 
   try {
     await batch.commit();
+    // Xóa cache localStorage & sessionStorage khi giáo viên cập nhật đề thi mới
+    clearExamLocalStorageCache({
+      examId: safeId,
+      examCode: normalizedCode,
+      publicCode: validPublicCode,
+    });
     invalidateCacheByPrefix('exam_lookup:');
     invalidateCacheByPrefix('teacher_ws:');
     invalidateCacheByPrefix('city_exams:');
@@ -948,6 +964,12 @@ export async function deleteExamFromFirestore(exam: Exam): Promise<void> {
   }
   try {
     await batch.commit();
+    // Xóa cache localStorage khi giáo viên xóa đề thi
+    clearExamLocalStorageCache({
+      examId: safeId,
+      examCode: normalizedCode,
+      publicCode: normalizePublicExamCode(exam.publicCode) || undefined,
+    });
     invalidateCacheByPrefix('exam_lookup:');
     invalidateCacheByPrefix('teacher_ws:');
     invalidateCacheByPrefix('city_exams:');
@@ -1182,6 +1204,11 @@ function revalidateCachedExamLookup(cached: CloudExamLookupResult): CloudExamLoo
   return null;
 }
 
+/**
+ * Tải đề thi công khai bằng đúng 1 lượt đọc getDoc() trên 1 document Firestore duy nhất
+ * (`publicExams/{code}` chứa sẵn toàn bộ mảng `questions` 3 phần + KaTeX).
+ * Ưu tiên tuyệt đối đọc từ `localStorage` (`hqtest_exam_${examId}`) trước -> 0 lượt Read khi F5/mở lại.
+ */
 export async function fetchPublicExamFromFirestore(
   rawCode: string,
   options?: { forceRefresh?: boolean }
@@ -1199,10 +1226,21 @@ export async function fetchPublicExamFromFirestore(
   const authScope = auth?.currentUser?.uid || 'guest';
   const cacheKey = `exam_lookup:code:${normalized || compact}:${authScope}`;
 
+  // Bước 1: Ưu tiên đọc từ localStorage (0 Firestore Read)
   if (!options?.forceRefresh && (normalized || compact)) {
-    const cached = getCachedValue<CloudExamLookupResult>(cacheKey);
-    if (cached) {
-      const validated = revalidateCachedExamLookup(cached);
+    const localHit = getCachedExamByCode(normalized || compact, { authScope });
+    if (localHit) {
+      const validatedLocal = revalidateCachedExamLookup({
+        status: 'found',
+        exam: localHit.exam,
+        ownerId: localHit.ownerId,
+      });
+      if (validatedLocal) return validatedLocal;
+    }
+
+    const sessionCached = getCachedValue<CloudExamLookupResult>(cacheKey);
+    if (sessionCached) {
+      const validated = revalidateCachedExamLookup(sessionCached);
       if (validated) return validated;
     }
   }
@@ -1215,6 +1253,93 @@ export async function fetchPublicExamFromFirestore(
 
     for (const code of candidateCodes) {
       if (!/^[A-Z0-9-]+$/.test(code) || code.length < 2 || code.length > 32) continue;
+
+      // Bước 2: Đọc trực tiếp 1 document `publicExams/{code}` duy nhất (chỉ 1 Read thay vì đọc rời từng câu hỏi)
+      let needsStatusFallback = false;
+      try {
+        const publicSnap = await getDoc(doc(db, 'publicExams', code));
+        if (publicSnap.exists()) {
+          const pubData = publicSnap.data() as Exam & { ownerId?: string };
+          const sanitizedExam = sanitizeExamForStudent({
+            ...pubData,
+            id: pubData.id || code,
+            code: normalizeExamCode(pubData.code || code),
+            maxAttempts: normalizeMaxAttempts(pubData.maxAttempts),
+          });
+          const strippedMetaExam: Exam = { ...sanitizedExam, questions: [] };
+
+          if (!pubData.isPublished) {
+            return {
+              status: 'not_published',
+              exam: strippedMetaExam,
+              ownerId: pubData.ownerId,
+              message: `Bài thi "${sanitizedExam.title}" (Mã: ${sanitizedExam.code}) hiện đang ở trạng thái Bản nháp hoặc đã được giáo viên đóng phòng thi.`,
+            };
+          }
+
+          const now = new Date();
+          if (pubData.openAt) {
+            const openTime = new Date(pubData.openAt);
+            if (!isNaN(openTime.getTime()) && now < openTime) {
+              const notStartedRes: CloudExamLookupResult = {
+                status: 'not_started',
+                exam: strippedMetaExam,
+                ownerId: pubData.ownerId,
+                message: `Bài thi chưa đến giờ mở phòng. Thời gian bắt đầu: ${openTime.toLocaleString('vi-VN')}`,
+              };
+              setCachedValue(cacheKey, notStartedRes, Math.min(EXAM_LOOKUP_CACHE_TTL_MS, 5 * 60 * 1000));
+              return notStartedRes;
+            }
+          }
+
+          if (pubData.closeAt) {
+            const closeTime = new Date(pubData.closeAt);
+            if (!isNaN(closeTime.getTime()) && now > closeTime) {
+              const expiredRes: CloudExamLookupResult = {
+                status: 'expired',
+                exam: strippedMetaExam,
+                ownerId: pubData.ownerId,
+                message: `Bài thi đã hết thời hạn tham gia lúc: ${closeTime.toLocaleString('vi-VN')}`,
+              };
+              setCachedValue(cacheKey, expiredRes, EXAM_LOOKUP_CACHE_TTL_MS);
+              return expiredRes;
+            }
+          }
+
+          const foundRes: CloudExamLookupResult = {
+            status: 'found',
+            exam: sanitizedExam,
+            ownerId: pubData.ownerId,
+          };
+          // Lưu đề thi vào localStorage (`hqtest_exam_${examId}`) & sessionStorage để lần F5 sau tốn 0 Read
+          saveExamToLocalStorageCache(sanitizedExam, {
+            ownerId: pubData.ownerId,
+            authScope,
+          });
+          setCachedValue(cacheKey, foundRes, EXAM_LOOKUP_CACHE_TTL_MS);
+          return foundRes;
+        }
+        // Document không tồn tại tại `publicExams/{code}` -> thử mã tiếp theo (không tốn Read dư)
+        continue;
+      } catch (pubError) {
+        const classifiedPub = classifyFirestoreError(pubError);
+        if (classifiedPub.status === 'unauthorized') {
+          // Rules từ chối đọc `publicExams` khi đề đang đóng (`isPublished: false`)
+          // hoặc đang khóa mật khẩu (`requiresPassword: true`) -> chỉ lúc này mới fallback đọc `examStatus/{code}`
+          needsStatusFallback = true;
+        } else {
+          console.warn('Cloud exam lookup error for code', code, pubError);
+          lastNonNotFoundFailure = {
+            status: classifiedPub.status,
+            message: classifiedPub.message,
+          };
+          continue;
+        }
+      }
+
+      if (!needsStatusFallback) continue;
+
+      // Fallback cho đề đang đóng hoặc đề có mật khẩu: đọc metadata nhẹ từ `examStatus/{code}`
       try {
         const statusSnap = await getDoc(doc(db, 'examStatus', code));
         if (!statusSnap.exists()) continue;
@@ -1330,17 +1455,22 @@ export async function fetchPublicExamFromFirestore(
           }
         }
 
-        // If exam is password-protected, NEVER fetch publicExams/{code} directly before unlock!
+        // Đề có mật khẩu: kiểm tra quyền đã mở khóa trên server hoặc yêu cầu nhập mật khẩu
         if (statusData.requiresPassword === true) {
           if (auth?.currentUser) {
             const { accessExamQuestionsOnServer } = await import('./examSecurityApi');
             const accessRes = await accessExamQuestionsOnServer(recordExamCode);
             if (accessRes.authorized && accessRes.exam) {
+              const sanitizedUnlocked = sanitizeExamForStudent(accessRes.exam);
               const unlockedRes: CloudExamLookupResult = {
                 status: 'found',
-                exam: sanitizeExamForStudent(accessRes.exam),
+                exam: sanitizedUnlocked,
                 ownerId: accessRes.exam.ownerId || statusData.ownerId,
               };
+              saveExamToLocalStorageCache(sanitizedUnlocked, {
+                ownerId: unlockedRes.ownerId,
+                authScope,
+              });
               setCachedValue(cacheKey, unlockedRes, EXAM_LOOKUP_CACHE_TTL_MS);
               return unlockedRes;
             }
@@ -1361,27 +1491,14 @@ export async function fetchPublicExamFromFirestore(
           };
         }
 
-        const publicSnap = await getDoc(doc(db, 'publicExams', code));
-        if (!publicSnap.exists()) {
-          return {
-            status: 'not_found',
-            message: `Không tìm thấy nội dung bài thi cho mã "${recordExamCode}".`,
-          };
-        }
-
-        const pubData = publicSnap.data() as Exam & { ownerId?: string };
-        const foundRes: CloudExamLookupResult = {
-          status: 'found',
-          exam: sanitizeExamForStudent({
-            ...pubData,
-            maxAttempts: normalizeMaxAttempts(pubData.maxAttempts ?? statusData.maxAttempts),
-          }),
-          ownerId: pubData.ownerId || statusData.ownerId,
+        return {
+          status: 'unauthorized',
+          exam: placeholderExam,
+          ownerId: statusData.ownerId,
+          message: 'Không đủ quyền truy cập dữ liệu bài thi này trên máy chủ. Vui lòng liên hệ giáo viên kiểm tra trạng thái mở thi.',
         };
-        setCachedValue(cacheKey, foundRes, EXAM_LOOKUP_CACHE_TTL_MS);
-        return foundRes;
       } catch (error) {
-        console.warn('Cloud exam lookup error for code', code, error);
+        console.warn('Cloud exam status fallback error for code', code, error);
         const classified = classifyFirestoreError(error);
         lastNonNotFoundFailure = {
           status: classified.status,
@@ -1403,6 +1520,12 @@ export async function fetchPublicExamFromFirestore(
   return task;
 }
 
+/**
+ * Tra cứu đề thi qua link rút gọn (`/${publicCode}`) tối ưu chỉ 1 Read duy nhất:
+ * 1. Đọc từ `localStorage` trước (0 Read).
+ * 2. Thử đọc thẳng 1 document `publicExams/{publicCode}` (1 Read với mã thống nhất 6 ký tự).
+ * 3. Chỉ fallback qua `examLinks/{publicCode}` nếu là đề cũ có `publicCode !== examCode`.
+ */
 export async function fetchPublicExamByPublicCode(
   rawPublicCode: string,
   options?: { forceRefresh?: boolean }
@@ -1425,10 +1548,21 @@ export async function fetchPublicExamByPublicCode(
   const authScope = auth?.currentUser?.uid || 'guest';
   const cacheKey = `exam_lookup:pub:${cleanPublicCode}:${authScope}`;
 
+  // Bước 1: Ưu tiên đọc từ localStorage (0 Firestore Read)
   if (!options?.forceRefresh) {
-    const cached = getCachedValue<CloudExamLookupResult>(cacheKey);
-    if (cached) {
-      const validated = revalidateCachedExamLookup(cached);
+    const localHit = getCachedExamByCode(cleanPublicCode, { authScope });
+    if (localHit) {
+      const validatedLocal = revalidateCachedExamLookup({
+        status: 'found',
+        exam: { ...localHit.exam, publicCode: cleanPublicCode },
+        ownerId: localHit.ownerId,
+      });
+      if (validatedLocal) return validatedLocal;
+    }
+
+    const sessionCached = getCachedValue<CloudExamLookupResult>(cacheKey);
+    if (sessionCached) {
+      const validated = revalidateCachedExamLookup(sessionCached);
       if (validated) return validated;
     }
   }
@@ -1438,21 +1572,31 @@ export async function fetchPublicExamByPublicCode(
 
   const task = (async (): Promise<CloudExamLookupResult> => {
     try {
+      // Bước 2: Đọc thẳng 1 document duy nhất tại `publicExams/{cleanPublicCode}` (1 Read)
+      const directRes = await fetchPublicExamFromFirestore(cleanPublicCode, options);
+      if (directRes.status !== 'not_found') {
+        const directFinal: CloudExamLookupResult = {
+          ...directRes,
+          exam: directRes.exam ? { ...directRes.exam, publicCode: cleanPublicCode } : undefined,
+          ...(directRes.status === 'not_published' ? { message: 'Đề thi hiện không còn khả dụng' } : {}),
+        };
+        if (directFinal.status === 'found' && directFinal.exam) {
+          saveExamToLocalStorageCache(directFinal.exam, {
+            ownerId: directFinal.ownerId,
+            authScope,
+          });
+          setCachedValue(cacheKey, directFinal, EXAM_LOOKUP_CACHE_TTL_MS);
+        } else if (directFinal.status === 'expired') {
+          setCachedValue(cacheKey, directFinal, EXAM_LOOKUP_CACHE_TTL_MS);
+        } else if (directFinal.status === 'not_started') {
+          setCachedValue(cacheKey, directFinal, Math.min(EXAM_LOOKUP_CACHE_TTL_MS, 5 * 60 * 1000));
+        }
+        return directFinal;
+      }
+
+      // Bước 3: Fallback cho đề cũ có mã link riêng biệt trong `examLinks/{cleanPublicCode}`
       const linkSnap = await getDoc(doc(db, 'examLinks', cleanPublicCode));
       if (!linkSnap.exists()) {
-        // Fallback: when an exam was created with unified 6-char code during server fallback,
-        // examStatus/{code} and publicExams/{code} still hold the exam directly.
-        const directRes = await fetchPublicExamFromFirestore(cleanPublicCode, options);
-        if (directRes.status !== 'not_found') {
-          const result: CloudExamLookupResult = {
-            ...directRes,
-            exam: directRes.exam ? { ...directRes.exam, publicCode: cleanPublicCode } : undefined,
-          };
-          if (result.status === 'found' || result.status === 'expired') {
-            setCachedValue(cacheKey, result, EXAM_LOOKUP_CACHE_TTL_MS);
-          }
-          return result;
-        }
         return {
           status: 'not_found',
           message: 'Đường dẫn đề thi không hợp lệ hoặc không tồn tại',
@@ -1503,7 +1647,13 @@ export async function fetchPublicExamByPublicCode(
         ...res,
         exam: res.exam ? { ...res.exam, publicCode: cleanPublicCode } : undefined,
       };
-      if (finalResult.status === 'found' || finalResult.status === 'expired') {
+      if (finalResult.status === 'found' && finalResult.exam) {
+        saveExamToLocalStorageCache(finalResult.exam, {
+          ownerId: finalResult.ownerId,
+          authScope,
+        });
+        setCachedValue(cacheKey, finalResult, EXAM_LOOKUP_CACHE_TTL_MS);
+      } else if (finalResult.status === 'expired') {
         setCachedValue(cacheKey, finalResult, EXAM_LOOKUP_CACHE_TTL_MS);
       } else if (finalResult.status === 'not_started') {
         setCachedValue(cacheKey, finalResult, Math.min(EXAM_LOOKUP_CACHE_TTL_MS, 5 * 60 * 1000));
