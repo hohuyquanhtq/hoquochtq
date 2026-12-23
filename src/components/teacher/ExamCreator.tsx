@@ -20,7 +20,10 @@ import {
   Eye,
   EyeOff,
   Award,
-  RefreshCw
+  RefreshCw,
+  BookOpen,
+  HardDrive,
+  Loader2,
 } from 'lucide-react';
 import { ChemRenderer } from '../../utils/chemRenderer';
 import { APP_CONFIG } from '../../constants/brand';
@@ -50,12 +53,23 @@ import {
   normalizeExamCode,
   normalizePublicExamCode,
 } from '../../utils/urlHelper';
-import { auth, extractAnswerKeyMap, syncExamToFirestore } from '../../services/firebase';
+import {
+  auth,
+  extractAnswerKeyMap,
+  syncExamToFirestore,
+  uploadExamImageToFirebaseStorage,
+} from '../../services/firebase';
 import {
   allocateExamPublicCodeOnServer,
   configureExamSecurityOnServer,
 } from '../../services/examSecurityApi';
 import { useNavigationGuard } from '../../hooks/useNavigationHistory';
+import {
+  estimateExamFirestoreSize,
+  extractQuestionGroupClusters,
+  hasGroupedQuestions,
+} from '../../utils/questionGroupHelper';
+import { optimizeExamQuestionsImages } from '../../utils/wordImageOptimizer';
 
 interface ExamCreatorProps {
   initialTitle?: string;
@@ -117,8 +131,10 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
   const [part2CustomScore, setPart2CustomScore] = useState(0.25);
   const [part3Score, setPart3Score] = useState(0.25);
 
-  // Online options
-  const [shuffleQuestions, setShuffleQuestions] = useState(true);
+  // Online options (đề có câu hỏi chùm như ĐGNL mặc định tắt đảo thứ tự câu để giữ mạch đọc hiểu)
+  const [shuffleQuestions, setShuffleQuestions] = useState(
+    () => !hasGroupedQuestions(initialQuestions)
+  );
   const [shuffleOptions, setShuffleOptions] = useState(true);
   const [maxAttempts, setMaxAttempts] = useState(1);
   const [showScoreAfterSubmit, setShowScoreAfterSubmit] = useState(true);
@@ -134,6 +150,51 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
   const [answerReviewMinScore, setAnswerReviewMinScore] = useState<string>('8.0');
   const [answerReviewEnabledAtLocal, setAnswerReviewEnabledAtLocal] = useState('');
   const [isSavingExam, setIsSavingExam] = useState(false);
+  const [isOptimizingImages, setIsOptimizingImages] = useState(false);
+  const [imageOptimizeNotice, setImageOptimizeNotice] = useState<string | null>(null);
+
+  const examHasGroupedQuestions = useMemo(() => hasGroupedQuestions(questions), [questions]);
+  const groupClusterMeta = useMemo(() => extractQuestionGroupClusters(questions), [questions]);
+  const firestoreSizeReport = useMemo(
+    () => estimateExamFirestoreSize({ questions }),
+    [questions]
+  );
+
+  const handleOptimizeImagesForCloud = async () => {
+    if (isOptimizingImages || questions.length === 0) return;
+    setIsOptimizingImages(true);
+    setImageOptimizeNotice(null);
+    setFormError(null);
+    try {
+      const beforeReport = estimateExamFirestoreSize({ questions });
+      const targetExamKey = pendingDraftRef.current?.examId || `draft_${Date.now()}`;
+      let uploadedCount = 0;
+      const optimizedQuestions = await optimizeExamQuestionsImages(questions, {
+        maxDataUrlChars: 95_000,
+        uploadToStorage: async (dataUrl, hash) => {
+          const url = await uploadExamImageToFirebaseStorage(dataUrl, hash, targetExamKey);
+          if (url) uploadedCount += 1;
+          return url;
+        },
+      });
+      setQuestions(optimizedQuestions);
+      const afterReport = estimateExamFirestoreSize({ questions: optimizedQuestions });
+      const savedKB = Math.max(0, Math.round((beforeReport.estimatedKB - afterReport.estimatedKB) * 10) / 10);
+      setImageOptimizeNotice(
+        uploadedCount > 0
+          ? `Đã tải ${uploadedCount} ảnh lên Firebase Storage (giảm ${savedKB} KB). Dung lượng mới: ${afterReport.estimatedKB} / ${afterReport.limitKB} KB.`
+          : `Đã nén tối ưu ảnh nhúng (giảm ${savedKB} KB). Dung lượng đề thi hiện còn ${afterReport.estimatedKB} / ${afterReport.limitKB} KB.`
+      );
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? `Không thể tối ưu ảnh trong đề: ${err.message}`
+          : 'Không thể tối ưu ảnh trong đề thi.'
+      );
+    } finally {
+      setIsOptimizingImages(false);
+    }
+  };
 
   // Protect unsaved exam draft from accidental Back button / tab switch
   const hasUnsavedDraft = useMemo(() => {
@@ -557,14 +618,36 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
         passwordUpdatedAt = secRes.passwordUpdatedAt;
       }
 
+      let finalQuestionsToSave = questions;
+      const preSaveSize = estimateExamFirestoreSize({ questions: finalQuestionsToSave });
+      if (preSaveSize.status === 'over_limit' || preSaveSize.base64TotalKB > 350) {
+        const optimizedRes = await optimizeExamQuestionsImages(finalQuestionsToSave, {
+          maxDataUrlChars: 80_000,
+          uploadToStorage: (dataUrl, hash) =>
+            uploadExamImageToFirebaseStorage(dataUrl, hash, examId),
+        }).catch(() => null);
+        if (optimizedRes) {
+          finalQuestionsToSave = optimizedRes;
+          setQuestions(finalQuestionsToSave);
+        }
+      }
+
       const newExam: Exam = {
         ...unifiedExamBase,
+        questions: finalQuestionsToSave,
+        totalQuestions: finalQuestionsToSave.length,
         passwordUpdatedAt: requiresPassword ? passwordUpdatedAt : null,
       };
       setCode(finalUnifiedCode);
 
       // 1. Sync exam projections to Cloud Firestore BEFORE localStorage so failed Firestore commit never leaves duplicate local drafts
-      await syncExamToFirestore(newExam, ownerId);
+      const syncResult = await syncExamToFirestore(newExam, ownerId);
+      if (syncResult && !syncResult.synced && syncResult.reason === 'document_too_large') {
+        setFormError(
+          'Dung lượng đề thi vượt giới hạn 1 MB của Firestore (thường do quá nhiều ảnh độ phân giải cao). Vui lòng nhấn "Nén & đẩy ảnh lên Storage" hoặc giảm kích thước ảnh rồi thử lại.'
+        );
+        return;
+      }
 
       // 2. Guaranteed local persistence with verified readback (NEVER contains plaintext password)
       const savedSuccess = StorageService.addExam(newExam, ownerId);
@@ -1105,6 +1188,80 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
               />
               <span className="font-medium text-slate-700">Đảo thứ tự phương án A, B, C, D</span>
             </label>
+
+            {examHasGroupedQuestions && (
+              <p className="text-[11px] text-teal-800 bg-teal-50/70 border border-teal-200 rounded-xl p-2.5 leading-relaxed">
+                Đề có <strong className="tabular-nums">{groupClusterMeta.clusters.length}</strong> ngữ liệu chùm ({firestoreSizeReport.groupedQuestionCount} câu). Các câu trong cùng ngữ liệu sẽ luôn giữ liền kề đúng thứ tự kể cả khi bật đảo câu; khuyến nghị tắt đảo câu cho đề ĐGNL 120 câu.
+              </p>
+            )}
+          </div>
+
+          {/* Firestore 1-Document Size Guard */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-xs space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-teal-600" />
+                <span>Dung lượng 1 Document</span>
+              </h2>
+              <span
+                className={`font-mono font-bold tabular-nums ${
+                  firestoreSizeReport.status === 'over_limit'
+                    ? 'text-rose-700'
+                    : firestoreSizeReport.status === 'warning'
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {firestoreSizeReport.estimatedKB} / {firestoreSizeReport.limitKB} KB
+              </span>
+            </div>
+
+            <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  firestoreSizeReport.status === 'over_limit'
+                    ? 'bg-rose-500'
+                    : firestoreSizeReport.status === 'warning'
+                    ? 'bg-amber-500'
+                    : 'bg-teal-500'
+                }`}
+                style={{ width: `${Math.min(100, firestoreSizeReport.percentOfLimit)}%` }}
+              />
+            </div>
+
+            <p className="text-[11px] text-slate-500 leading-relaxed tabular-nums">
+              Toàn bộ đề lưu gọn trong 1 document Firestore (1 Read khi học sinh mở bài)
+              {firestoreSizeReport.groupCount > 0 && ` · ${firestoreSizeReport.groupCount} ngữ liệu chung`}
+              {firestoreSizeReport.base64ImageCount > 0 &&
+                ` · ${firestoreSizeReport.base64ImageCount} ảnh nhúng (~${firestoreSizeReport.base64TotalKB} KB)`}
+              .
+            </p>
+
+            {(firestoreSizeReport.status !== 'safe' || firestoreSizeReport.base64ImageCount > 0) && (
+              <button
+                type="button"
+                disabled={isOptimizingImages}
+                onClick={() => void handleOptimizeImagesForCloud()}
+                className="w-full py-2 px-3 rounded-xl border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60"
+              >
+                {isOptimizingImages ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <HardDrive className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isOptimizingImages
+                    ? 'Đang nén & tải ảnh lên Storage...'
+                    : 'Nén & đẩy ảnh lên Firebase Storage'}
+                </span>
+              </button>
+            )}
+
+            {imageOptimizeNotice && (
+              <p className="text-[11px] text-emerald-700 font-medium leading-relaxed">
+                {imageOptimizeNotice}
+              </p>
+            )}
           </div>
         </div>
 
@@ -1203,12 +1360,37 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
                 const isDragging = draggedIndex === idx;
                 const isDragTarget = dragOverIndex === idx && draggedIndex !== null && draggedIndex !== idx;
                 const topicDisplay = getQuestionTopicDisplay(q);
+                const cluster = groupClusterMeta.clusterByQuestionIndex.get(idx);
+                const isFirstInCluster = Boolean(cluster && cluster.startIndex === idx);
 
                 return (
-                  <div
-                    key={q.id}
-                    draggable
-                    onDragStart={(e) => {
+                  <React.Fragment key={q.id}>
+                    {isFirstInCluster && cluster && (
+                      <div className="bg-teal-50/40 border border-teal-200 rounded-2xl p-4 space-y-2">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="inline-flex items-center gap-1.5 font-bold text-teal-900">
+                            <BookOpen className="w-4 h-4 text-teal-700 shrink-0" />
+                            <span>
+                              Ngữ liệu chùm · Câu {cluster.startNumber}–{cluster.endNumber} ({cluster.questionIndices.length} câu)
+                            </span>
+                          </span>
+                          <span className="text-[11px] text-teal-700 font-medium">
+                            Hiển thị song song (Split View) khi thi
+                          </span>
+                        </div>
+                        {cluster.groupTitle && (
+                          <p className="text-xs font-semibold text-slate-800">{cluster.groupTitle}</p>
+                        )}
+                        {cluster.groupContent && (
+                          <div className="text-xs text-slate-700 bg-white border border-slate-200/80 rounded-xl p-3 max-h-48 overflow-y-auto leading-relaxed">
+                            <ChemRenderer text={cluster.groupContent} />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div
+                      draggable
+                      onDragStart={(e) => {
                       setDraggedIndex(idx);
                       e.dataTransfer.effectAllowed = 'move';
                       e.dataTransfer.setData('text/plain', String(idx));
@@ -1366,6 +1548,7 @@ export const ExamCreator: React.FC<ExamCreatorProps> = ({
                       </div>
                     )}
                   </div>
+                  </React.Fragment>
                 );
               })
             )}

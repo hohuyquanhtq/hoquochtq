@@ -1,4 +1,5 @@
 import { QuestionType, SectionDetectionMethod } from '../types';
+import { isPassageGroupHeaderLine } from './questionGroupHelper';
 
 export interface SectionDetectionCandidate {
   type: QuestionType | 'ambiguous';
@@ -112,6 +113,9 @@ function looksLikeProseAfterHeader(normRest: string): boolean {
  * - Pure wrapped question-range fragments like "câu 1 đến câu 6.", "Câu 1 - 6"
  */
 export function isExamHeaderOrInstructionLine(rawLine: string): boolean {
+  // Không nuốt nhầm dòng mở đầu ngữ liệu câu hỏi chùm (VD: "Dựa vào thông tin dưới đây để trả lời các câu từ 51 đến 54:")
+  if (isPassageGroupHeaderLine(rawLine)) return false;
+
   const cleaned = cleanSectionHeaderLine(rawLine);
   if (!cleaned) return false;
   const norm = removeDiacritics(cleaned);
@@ -177,6 +181,7 @@ export function isExamHeaderOrInstructionLine(rawLine: string): boolean {
  * e.g. "TRẮC NGHIỆM ĐÚNG SAI" or "Thí sinh trả lời từ câu 1 đến câu 4..." or "(2,0 điểm)".
  */
 export function isSectionSubtitleLine(rawLine: string): boolean {
+  if (isPassageGroupHeaderLine(rawLine)) return false;
   const cleaned = cleanSectionHeaderLine(rawLine);
   if (!cleaned || cleaned.length > 600) return false;
 
@@ -360,6 +365,11 @@ export function extractExamHeaderMetadata(lines: string[]): ExamHeaderExtraction
     const nextLine = lines[i + 1];
     const cleaned = cleanSectionHeaderLine(line);
     const norm = removeDiacritics(cleaned);
+
+    // Dừng quét phần header ngay khi gặp dòng mở ngữ liệu câu hỏi chùm hoặc Câu 1
+    if (isPassageGroupHeaderLine(line)) {
+      break;
+    }
 
     // Stop immediately if a genuine numbered "Câu <N>" question appears before any PHẦN header
     // (covers exams that omit the "PHẦN I" banner and start straight with "Câu 1.")

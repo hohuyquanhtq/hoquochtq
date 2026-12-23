@@ -50,6 +50,7 @@ export function extractQuestionImageUrls(question: Question): string[] {
   if (question.imageUrl && question.imageUrl.trim()) {
     urls.push(question.imageUrl.trim());
   }
+  collectFromText(question.groupContent);
   collectFromText(question.content);
   question.options?.forEach((o) => collectFromText(o.text));
   question.statements?.forEach((s) => collectFromText(s.statement));
@@ -159,22 +160,101 @@ async function optimizeRichTextImages(text?: string): Promise<string | undefined
   return result;
 }
 
+async function optimizeRichTextImagesWithResolver(
+  text: string | undefined,
+  resolveDataUrl: (url: string) => Promise<string>
+): Promise<string | undefined> {
+  if (!text || !text.includes('data:image/')) return text;
+
+  const mdMatches: { full: string; alt: string; url: string }[] = [];
+  const mdRegex = new RegExp(INLINE_DATA_IMAGE_REGEX.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = mdRegex.exec(text)) !== null) {
+    mdMatches.push({ full: m[0], alt: m[1] || 'Hinh_anh_minh_hoa', url: m[2] });
+  }
+
+  const htmlMatches: { full: string; url: string }[] = [];
+  const htmlRegex = new RegExp(INLINE_HTML_IMG_REGEX.source, 'gi');
+  while ((m = htmlRegex.exec(text)) !== null) {
+    htmlMatches.push({ full: m[0], url: m[1] });
+  }
+
+  if (mdMatches.length === 0 && htmlMatches.length === 0) return text;
+
+  let result = text;
+  for (const item of mdMatches) {
+    const nextUrl = await resolveDataUrl(item.url);
+    if (nextUrl !== item.url) {
+      result = result.replace(item.full, `![${item.alt}](${nextUrl})`);
+    }
+  }
+  for (const item of htmlMatches) {
+    const nextUrl = await resolveDataUrl(item.url);
+    if (nextUrl !== item.url) {
+      result = result.replace(item.full, item.full.replace(item.url, nextUrl));
+    }
+  }
+  return result;
+}
+
 /**
- * Optimizes any oversized embedded Word images inside a Question while preserving
- * all formulas, subscripts/superscripts, reaction equations, tables, and diagrams.
+ * Optimizes any oversized embedded Word images inside a Question (including shared groupContent)
+ * while preserving all formulas, subscripts/superscripts, reaction equations, tables, and diagrams.
  */
-export async function optimizeQuestionEmbeddedImages(question: Question): Promise<Question> {
-  const nextContent = (await optimizeRichTextImages(question.content)) ?? question.content;
-  const nextExplanation = await optimizeRichTextImages(question.explanation);
-  const nextImageUrl = question.imageUrl
-    ? await optimizeDataImageUrlIfNeeded(question.imageUrl, MAX_QUESTION_IMAGE_URL_CHARS - 1024)
-    : undefined;
+export async function optimizeQuestionEmbeddedImages(
+  question: Question,
+  options?: {
+    maxDataUrlChars?: number;
+    uploadToStorage?: (dataUrl: string, imageHash: string) => Promise<string | null>;
+    resolvedCache?: Map<string, string>;
+  }
+): Promise<Question> {
+  const maxChars = options?.maxDataUrlChars ?? IMAGE_OPTIMIZE_THRESHOLD_CHARS;
+  const cache = options?.resolvedCache ?? new Map<string, string>();
+
+  const resolveDataUrl = async (url: string): Promise<string> => {
+    if (!url || !url.startsWith('data:image/')) return url;
+    const hash = hashStringDeterministic(url);
+    if (cache.has(hash)) return cache.get(hash)!;
+
+    // 1. Nén raster quá khổ xuống WebP/JPEG trước (giữ nét biểu đồ/công thức)
+    const compressed =
+      url.length > maxChars ? await optimizeDataImageUrlIfNeeded(url, maxChars) : url;
+
+    // 2. Nếu có Storage uploader và ảnh vẫn còn lớn (> 45 KB), đẩy lên Firebase Storage để không làm phình Firestore doc 1 MiB
+    let finalUrl = compressed;
+    if (options?.uploadToStorage && compressed.length > 45_000) {
+      try {
+        const uploadedUrl = await options.uploadToStorage(compressed, hash);
+        if (uploadedUrl && /^https?:\/\//i.test(uploadedUrl)) {
+          finalUrl = uploadedUrl;
+        }
+      } catch {
+        // Fallback giữ ảnh đã nén WebP/JPEG nếu Storage chưa bật hoặc lỗi mạng
+      }
+    }
+
+    cache.set(hash, finalUrl);
+    return finalUrl;
+  };
+
+  const nextGroupContent = await optimizeRichTextImagesWithResolver(
+    question.groupContent,
+    resolveDataUrl
+  );
+  const nextContent =
+    (await optimizeRichTextImagesWithResolver(question.content, resolveDataUrl)) ?? question.content;
+  const nextExplanation = await optimizeRichTextImagesWithResolver(
+    question.explanation,
+    resolveDataUrl
+  );
+  const nextImageUrl = question.imageUrl ? await resolveDataUrl(question.imageUrl) : undefined;
 
   const nextOptions = question.options
     ? await Promise.all(
         question.options.map(async (opt) => ({
           ...opt,
-          text: (await optimizeRichTextImages(opt.text)) ?? opt.text,
+          text: (await optimizeRichTextImagesWithResolver(opt.text, resolveDataUrl)) ?? opt.text,
         }))
       )
     : undefined;
@@ -183,20 +263,48 @@ export async function optimizeQuestionEmbeddedImages(question: Question): Promis
     ? await Promise.all(
         question.statements.map(async (st) => ({
           ...st,
-          statement: (await optimizeRichTextImages(st.statement)) ?? st.statement,
-          explanation: await optimizeRichTextImages(st.explanation),
+          statement:
+            (await optimizeRichTextImagesWithResolver(st.statement, resolveDataUrl)) ??
+            st.statement,
+          explanation: await optimizeRichTextImagesWithResolver(st.explanation, resolveDataUrl),
         }))
       )
     : undefined;
 
   return {
     ...question,
+    ...(nextGroupContent !== undefined ? { groupContent: nextGroupContent } : {}),
     content: nextContent,
     ...(nextExplanation !== undefined ? { explanation: nextExplanation } : {}),
     ...(nextImageUrl !== undefined ? { imageUrl: nextImageUrl } : {}),
     ...(nextOptions !== undefined ? { options: nextOptions } : {}),
     ...(nextStatements !== undefined ? { statements: nextStatements } : {}),
   };
+}
+
+/**
+ * Tối ưu toàn bộ ảnh nhúng (base64) trong đề thi 120 câu ĐGNL, dùng chung cache theo hash
+ * để không nén/upload lặp lại ảnh trong cùng một nhóm ngữ liệu `groupContent`.
+ */
+export async function optimizeExamQuestionsImages(
+  questions: readonly Question[],
+  options?: {
+    maxDataUrlChars?: number;
+    uploadToStorage?: (dataUrl: string, imageHash: string) => Promise<string | null>;
+  }
+): Promise<Question[]> {
+  const sharedCache = new Map<string, string>();
+  const out: Question[] = [];
+  for (const q of questions) {
+    out.push(
+      await optimizeQuestionEmbeddedImages(q, {
+        maxDataUrlChars: options?.maxDataUrlChars,
+        uploadToStorage: options?.uploadToStorage,
+        resolvedCache: sharedCache,
+      })
+    );
+  }
+  return out;
 }
 
 /**

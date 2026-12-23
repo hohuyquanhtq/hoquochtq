@@ -25,6 +25,8 @@ import {
   Cpu,
   Check,
   Download,
+  BookOpen,
+  HardDrive,
 } from 'lucide-react';
 import { downloadStandardChemistryWordTemplate } from '../../services/sampleWordTemplateService';
 import {
@@ -51,6 +53,7 @@ import {
   COGNITIVE_LEVEL_BADGE_STYLES,
   extractCognitiveLevelTag,
 } from '../../utils/cognitiveLevelTagParser';
+import { estimateExamFirestoreSize } from '../../utils/questionGroupHelper';
 
 interface ExamUploaderProps {
   onSaveToQuestionBank: (questions: Question[]) => void;
@@ -1466,6 +1469,34 @@ export const ExamUploader: React.FC<ExamUploaderProps> = ({
                       <span>{parsedResult.part3LengthWarningsCount} đáp án Phần III vượt 4 ký tự</span>
                     </span>
                   )}
+                  {(parsedResult.groupPassagesCount ?? 0) > 0 && (
+                    <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-teal-800 tabular-nums">
+                      <BookOpen className="w-4 h-4 text-teal-600 shrink-0" />
+                      <span>
+                        {parsedResult.groupPassagesCount} ngữ liệu chùm ({parsedResult.groupedQuestionsCount ?? 0} câu)
+                      </span>
+                    </span>
+                  )}
+                  {(() => {
+                    const sizeEst = estimateExamFirestoreSize({ questions: parsedResult.questions });
+                    return (
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-mono font-semibold tabular-nums ${
+                          sizeEst.status === 'over_limit'
+                            ? 'text-rose-700'
+                            : sizeEst.status === 'warning'
+                            ? 'text-amber-700'
+                            : 'text-slate-500'
+                        }`}
+                        title="Dung lượng ước tính khi lưu toàn bộ đề vào 1 document Firestore (giới hạn 1.024 KB)"
+                      >
+                        <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          ~{sizeEst.estimatedKB} / {sizeEst.limitKB} KB
+                        </span>
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -1968,6 +1999,28 @@ export const ExamUploader: React.FC<ExamUploaderProps> = ({
                             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                             <span>{q.parseWarning}</span>
                           </div>
+                        )}
+
+                        {(q.groupContent || q.groupTitle) && (
+                          <details className="mb-3 rounded-xl border border-teal-200 bg-teal-50/40 overflow-hidden">
+                            <summary className="px-3.5 py-2 cursor-pointer list-none flex items-center justify-between gap-2 text-xs font-bold text-teal-900">
+                              <span className="inline-flex items-center gap-1.5 truncate">
+                                <BookOpen className="w-3.5 h-3.5 text-teal-600 shrink-0" />
+                                <span className="truncate">
+                                  Ngữ liệu chung ({q.groupId || 'chùm'})
+                                  {q.groupTitle ? ` · ${q.groupTitle}` : ''}
+                                </span>
+                              </span>
+                              <span className="text-[11px] font-semibold text-teal-700 shrink-0">
+                                Xem ngữ liệu
+                              </span>
+                            </summary>
+                            {q.groupContent && (
+                              <div className="px-3.5 py-2.5 border-t border-teal-100 bg-white text-sm text-slate-800 leading-relaxed max-h-56 overflow-y-auto">
+                                <ChemRenderer text={q.groupContent} />
+                              </div>
+                            )}
+                          </details>
                         )}
 
                         <div className="text-[15px] sm:text-base text-slate-900 font-medium my-2 leading-relaxed">

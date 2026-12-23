@@ -16,6 +16,7 @@ import {
   Eye,
   RefreshCw,
   RotateCcw,
+  BookOpen,
 } from 'lucide-react';
 import { ChemRenderer } from '../../utils/chemRenderer';
 import {
@@ -24,6 +25,10 @@ import {
 } from '../../services/examSecurityApi';
 import { rehydrateExamWithAnswerKeys } from '../../services/firebase';
 import { StudentExamAttemptSummary } from '../../utils/examAttempts';
+import {
+  extractQuestionGroupClusters,
+  hydrateQuestionGroups,
+} from '../../utils/questionGroupHelper';
 
 interface ExamResultViewProps {
   submission: StudentSubmission;
@@ -111,7 +116,14 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
     setRequestError(null);
   }, [submission.id, answerReviewCheck]);
 
-  const activeExam = unlockedExam || exam;
+  const rawActiveExam = unlockedExam || exam;
+  const hydratedReviewQuestions = rawActiveExam
+    ? hydrateQuestionGroups(rawActiveExam.questions)
+    : [];
+  const activeExam = rawActiveExam
+    ? { ...rawActiveExam, questions: hydratedReviewQuestions }
+    : undefined;
+  const reviewGroupMeta = extractQuestionGroupClusters(hydratedReviewQuestions);
   const showScore = activeExam ? activeExam.showScoreAfterSubmit !== false : true;
 
   // Determine whether answer review is authorized AND keys are ready
@@ -424,13 +436,42 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                 );
               }
 
+              const groupCluster = reviewGroupMeta.clusterByQuestionIndex.get(idx);
+              const isFirstInGroup = Boolean(groupCluster && groupCluster.startIndex === idx);
+
               return (
-                <div
-                  key={q.id}
-                  className={`bg-white border rounded-2xl p-5 shadow-xs space-y-3 ${
-                    isQuestionCorrect ? 'border-emerald-200' : 'border-rose-200'
-                  }`}
-                >
+                <React.Fragment key={q.id}>
+                  {isFirstInGroup && groupCluster && (groupCluster.groupContent || groupCluster.groupTitle) && (
+                    <details
+                      open
+                      className="bg-teal-50/40 border border-teal-200 rounded-2xl overflow-hidden"
+                    >
+                      <summary className="px-5 py-3 cursor-pointer list-none flex items-center justify-between gap-2 text-xs font-bold text-teal-900 select-none">
+                        <span className="inline-flex items-center gap-2">
+                          <BookOpen className="w-4 h-4 text-teal-600 shrink-0" />
+                          <span>
+                            Ngữ liệu dùng chung · Câu {groupCluster.startNumber}–{groupCluster.endNumber}
+                          </span>
+                        </span>
+                        <span className="text-[11px] font-semibold text-teal-700">
+                          Nhấn để thu gọn / mở rộng
+                        </span>
+                      </summary>
+                      <div className="px-5 pb-4 pt-2 border-t border-teal-100 bg-white space-y-2 text-sm text-slate-800 leading-relaxed">
+                        {groupCluster.groupTitle && (
+                          <p className="font-semibold text-slate-900">{groupCluster.groupTitle}</p>
+                        )}
+                        {groupCluster.groupContent && (
+                          <ChemRenderer text={groupCluster.groupContent} />
+                        )}
+                      </div>
+                    </details>
+                  )}
+                  <div
+                    className={`bg-white border rounded-2xl p-5 shadow-xs space-y-3 ${
+                      isQuestionCorrect ? 'border-emerald-200' : 'border-rose-200'
+                    }`}
+                  >
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <span className={`w-6 h-6 rounded-lg text-xs font-bold flex items-center justify-center ${
@@ -611,7 +652,8 @@ export const ExamResultView: React.FC<ExamResultViewProps> = ({
                       <ChemRenderer text={q.explanation} />
                     </div>
                   )}
-                </div>
+                  </div>
+                </React.Fragment>
               );
             })}
           </div>

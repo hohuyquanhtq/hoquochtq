@@ -30,6 +30,10 @@ import {
   downloadSingleVariantDocx,
   exportShuffledExamBundleAsZip,
 } from '../../services/docxExportService';
+import {
+  extractQuestionGroupClusters,
+  hasGroupedQuestions,
+} from '../../utils/questionGroupHelper';
 
 interface ShuffleExamTabProps {
   exams?: Exam[];
@@ -125,6 +129,16 @@ export const ShuffleExamTab: React.FC<ShuffleExamTabProps> = ({
     [codePrefix, variantCount]
   );
 
+  const sourceHasGroups = useMemo(
+    () => hasGroupedQuestions(sourceQuestions),
+    [sourceQuestions]
+  );
+
+  const sourceGroupClusters = useMemo(
+    () => extractQuestionGroupClusters(sourceQuestions).clusters,
+    [sourceQuestions]
+  );
+
   const missingAnswerCount = useMemo(() => {
     let missing = 0;
     for (const q of groupedSource.part1) {
@@ -176,6 +190,9 @@ export const ShuffleExamTab: React.FC<ShuffleExamTabProps> = ({
       }
 
       setSourceQuestions(result.questions);
+      if (hasGroupedQuestions(result.questions)) {
+        setShuffleQuestionsInPart(false);
+      }
       setSourceFileName(file.name);
       setSelectedSystemExamId('');
       setBundle(null);
@@ -228,6 +245,9 @@ export const ShuffleExamTab: React.FC<ShuffleExamTabProps> = ({
     }
 
     setSourceQuestions(found.questions);
+    if (hasGroupedQuestions(found.questions)) {
+      setShuffleQuestionsInPart(false);
+    }
     setSourceFileName(`${found.title} (Đề có sẵn)`);
     setBundle(null);
     setPreviewTab('source');
@@ -608,6 +628,12 @@ export const ShuffleExamTab: React.FC<ShuffleExamTabProps> = ({
                   </span>
                 </span>
               </label>
+
+              {sourceHasGroups && (
+                <p className="text-xs text-teal-800 bg-teal-50/70 border border-teal-200 rounded-lg px-3 py-2 leading-relaxed">
+                  Phát hiện <strong className="tabular-nums">{sourceGroupClusters.length}</strong> nhóm câu hỏi chùm dùng chung ngữ liệu. Hệ thống tự động giữ nguyên các câu trong cùng nhóm liền kề đúng thứ tự (không bao giờ tách rời ngữ liệu). Với đề ĐGNL, bạn có thể tắt đảo câu hỏi và chỉ đảo đáp án A, B, C, D.
+                </p>
+              )}
 
               <label className="flex items-start gap-3 cursor-pointer py-1">
                 <input

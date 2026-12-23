@@ -41,6 +41,11 @@ import {
   mapDetailedSolutionsToQuestions,
   parseDetailedSolutionsBlock,
 } from './detailedSolutionParser';
+import {
+  detectPassageGroupHeader,
+  isManualGroupCloseTag,
+  isManualGroupScopeEndTag,
+} from './questionGroupHelper';
 
 export {
   detectSectionHeader,
@@ -605,6 +610,10 @@ interface RawQuestionBlock {
   sectionId: string;
   rawText: string;
   headerTag?: string;
+  // Thông tin câu hỏi chùm dùng chung ngữ liệu (nếu thuộc 1 nhóm đọc hiểu/biểu đồ)
+  groupId?: string;
+  groupTitle?: string;
+  groupContent?: string;
 }
 
 /**
@@ -833,6 +842,9 @@ export function recalculateParsedExamResult(
 
   const hasAmbiguousSections = updatedSections.some(s => s.needsConfirmation && !s.teacherConfirmed);
 
+  const groupIdsSet = new Set(questions.map(q => q.groupId).filter((g): g is string => Boolean(g && g.trim())));
+  const groupedQuestionsCount = questions.filter(q => Boolean(q.groupId && q.groupId.trim())).length;
+
   return {
     ...base,
     totalQuestions: questions.length,
@@ -856,6 +868,8 @@ export function recalculateParsedExamResult(
     hasAmbiguousSections,
     sectionsConfirmed: sectionsConfirmed !== undefined ? sectionsConfirmed : !hasAmbiguousSections,
     part3LengthWarningsCount: answerItems.filter(it => it.section === 'part3' && (it.validationIssues?.length || 0) > 0).length,
+    groupPassagesCount: groupIdsSet.size,
+    groupedQuestionsCount,
   };
 }
 
@@ -902,12 +916,53 @@ export function parseExamContent(
     extraMeta?.extractedTables
   );
 
-  // 4. Split question lines into distinct question blocks while tracking section transitions & metadata
+  // 4. Split question lines into distinct question blocks while tracking section transitions & grouped passages (câu hỏi chùm)
   const sectionTrackers: InternalSectionTracker[] = [];
   const sectionTrackerById = new Map<string, InternalSectionTracker>();
   const questionBlocks: RawQuestionBlock[] = [];
   let activeSection: InternalSectionTracker | null = null;
-  let activeBlock: { promptNum: number; sectionId: string; headerTag?: string; lines: string[] } | null = null;
+  let activeBlock: {
+    promptNum: number;
+    sectionId: string;
+    headerTag?: string;
+    groupId?: string;
+    groupTitle?: string;
+    groupContent?: string;
+    lines: string[];
+  } | null = null;
+
+  // Trạng thái bóc tách ngữ liệu chung cho câu hỏi chùm (ĐGNL ĐHQG TP.HCM / bài đọc hiểu / bảng biểu)
+  let groupCounter = 0;
+  let collectingGroup: {
+    id: string;
+    title: string;
+    rangeStart?: number;
+    rangeEnd?: number;
+    isManualTag: boolean;
+    lines: string[];
+  } | null = null;
+  let activeGroup: {
+    id: string;
+    title: string;
+    content: string;
+    rangeStart?: number;
+    rangeEnd?: number;
+  } | null = null;
+
+  const finalizeCollectingGroup = () => {
+    if (!collectingGroup) return;
+    const content = collectingGroup.lines.join('\n').trim();
+    if (content || collectingGroup.title) {
+      activeGroup = {
+        id: collectingGroup.id,
+        title: collectingGroup.title,
+        content,
+        rangeStart: collectingGroup.rangeStart,
+        rangeEnd: collectingGroup.rangeEnd,
+      };
+    }
+    collectingGroup = null;
+  };
 
   const ensureFallbackSection = (): InternalSectionTracker => {
     const id = `sec_${sectionTrackers.length + 1}`;
@@ -934,6 +989,13 @@ export function parseExamContent(
           sectionId: activeBlock.sectionId,
           headerTag: activeBlock.headerTag,
           rawText: joinedRawText,
+          ...(activeBlock.groupId
+            ? {
+                groupId: activeBlock.groupId,
+                groupTitle: activeBlock.groupTitle,
+                groupContent: activeBlock.groupContent,
+              }
+            : {}),
         });
       }
       activeBlock = null;
@@ -953,14 +1015,32 @@ export function parseExamContent(
       isDetailedSolutionsHeader(line)
     ) {
       flushActiveBlock();
+      collectingGroup = null;
+      activeGroup = null;
       break;
     }
 
+    // 0a. Thẻ đóng khối ngữ liệu thủ công [/NHOM]
+    if (isManualGroupCloseTag(line)) {
+      finalizeCollectingGroup();
+      continue;
+    }
+
+    // 0b. Thẻ kết thúc phạm vi câu hỏi chùm thủ công [HET_NHOM] / [/CHUM]
+    if (isManualGroupScopeEndTag(line)) {
+      flushActiveBlock();
+      collectingGroup = null;
+      activeGroup = null;
+      continue;
+    }
+
     // 1. Check for Section Header FIRST (PHẦN I/1, PHẦN II/2, PHẦN III/3)
-    //    Once recognized, update activeSection and completely ignore/skip this header + its subtitle instructions.
+    //    Once recognized, update activeSection and reset any ongoing passage group.
     const secCandidate = detectSectionHeaderDetailed(line);
     if (secCandidate) {
       flushActiveBlock();
+      collectingGroup = null;
+      activeGroup = null;
 
       // Merge up to 4 immediate subtitle/instruction lines (e.g. "Thí sinh trả lời từ câu 1 đến câu 6...", "(2,0 điểm)")
       let combinedRawTitle = secCandidate.rawTitle;
@@ -969,15 +1049,13 @@ export function parseExamContent(
       for (let lookahead = 1; lookahead <= 4 && idx + 1 < lines.length; lookahead++) {
         const nextLine = lines[idx + 1];
         if (/^[\-–—*_\s|]*HẾT[\-–—*_\s|]*$/i.test(nextLine) || /^(?:BẢNG\s+)?ĐÁP\s*ÁN/i.test(nextLine)) break;
+        if (detectPassageGroupHeader(nextLine)) break;
 
         const nextHeader = detectSectionHeaderDetailed(nextLine);
         if (nextHeader && nextHeader.method === 'roman_header') {
-          // Next line starts a distinct Roman section header (e.g., empty Part I followed directly by PHẦN II)
           break;
         }
 
-        // Check header/instruction & wrapped range continuations BEFORE matchQuestionStart
-        // so wrapped "...từ\ncâu 1 đến câu 6." is ALWAYS absorbed into the section header, never turned into a question!
         const isWrappedRangeContinuation =
           /(?:từ|đến|tới)\s*$/i.test(combinedRawTitle) && /^(?:câu|Câu)\s*\d+\b/i.test(nextLine);
 
@@ -1010,6 +1088,66 @@ export function parseExamContent(
       continue;
     }
 
+    // 1.5. Nhận diện tiêu đề mở khối ngữ liệu câu hỏi chùm (tự động hoặc thẻ [NHOM]...[/NHOM])
+    const passageHeader = detectPassageGroupHeader(line);
+    if (passageHeader) {
+      flushActiveBlock();
+      groupCounter += 1;
+      const newGroupId = `group_${groupCounter}`;
+      const hasInlineClose =
+        passageHeader.isManualTag && /\[\s*\/\s*NH[OÓÔ]M\s*\]\s*$/i.test(line.trim());
+
+      if (hasInlineClose) {
+        // Thẻ [NHOM] nội dung [/NHOM] gói gọn trên cùng 1 dòng
+        collectingGroup = null;
+        activeGroup = {
+          id: newGroupId,
+          title: passageHeader.title,
+          content: passageHeader.inlineBody || '',
+          rangeStart: passageHeader.rangeStart,
+          rangeEnd: passageHeader.rangeEnd,
+        };
+      } else {
+        // Mở trạng thái gom toàn bộ đoạn văn, bảng <table> và <img> vào groupContent cho đến câu hỏi con đầu tiên
+        activeGroup = null;
+        collectingGroup = {
+          id: newGroupId,
+          title: passageHeader.title,
+          rangeStart: passageHeader.rangeStart,
+          rangeEnd: passageHeader.rangeEnd,
+          isManualTag: passageHeader.isManualTag,
+          lines: passageHeader.inlineBody ? [passageHeader.inlineBody] : [],
+        };
+      }
+      continue;
+    }
+
+    // 1.6. Nếu đang thu thập nội dung khối ngữ liệu chung (đoạn văn / bảng số liệu / biểu đồ)
+    if (collectingGroup) {
+      // Kiểm tra nếu dòng chứa thẻ đóng [/NHOM] ở cuối dòng
+      if (collectingGroup.isManualTag && /\[\s*\/\s*NH[OÓÔ]M\s*\]\s*$/i.test(line)) {
+        const beforeClose = line.replace(/\[\s*\/\s*NH[OÓÔ]M\s*\]\s*$/i, '').trim();
+        if (beforeClose) collectingGroup.lines.push(beforeClose);
+        finalizeCollectingGroup();
+        continue;
+      }
+
+      // Kiểm tra xem đã chạm tới câu hỏi con đầu tiên ("Câu 51.") chưa
+      const firstChildMatch = matchQuestionStart(line, {
+        isBeforeFirstSection: activeSection === null,
+        nextLine: lines[idx + 1],
+      });
+
+      if (firstChildMatch) {
+        // Đã gặp câu hỏi con đầu tiên -> chốt khối ngữ liệu vào activeGroup và xử lý tiếp câu hỏi này
+        finalizeCollectingGroup();
+      } else {
+        // Tiếp tục gom nguyên vẹn văn bản, HTML <table>, <img> và công thức vào ngữ liệu chung
+        collectingGroup.lines.push(line);
+        continue;
+      }
+    }
+
     // 2. Header & Metadata Filtering: Always skip exam instruction / boilerplate / metadata lines
     if (isExamHeaderOrInstructionLine(line)) {
       continue;
@@ -1031,10 +1169,31 @@ export function parseExamContent(
       if (!activeSection) {
         activeSection = ensureFallbackSection();
       }
+
+      // Tự động ngắt nhóm nếu câu hỏi đã vượt quá phạm vi số câu ghi trên tiêu đề nhóm (VD: Câu 55 sau nhóm 51-54)
+      if (activeGroup) {
+        const outOfUpperBound =
+          typeof activeGroup.rangeEnd === 'number' && qMatch.num > activeGroup.rangeEnd;
+        const restartedNumbering =
+          typeof activeGroup.rangeStart === 'number' &&
+          activeGroup.rangeStart > 1 &&
+          qMatch.num < activeGroup.rangeStart;
+        if (outOfUpperBound || restartedNumbering) {
+          activeGroup = null;
+        }
+      }
+
       activeBlock = {
         promptNum: qMatch.num,
         sectionId: activeSection.id,
         headerTag: qMatch.headerTag,
+        ...(activeGroup
+          ? {
+              groupId: activeGroup.id,
+              groupTitle: activeGroup.title,
+              groupContent: activeGroup.content,
+            }
+          : {}),
         lines: qMatch.rest ? [qMatch.rest] : [],
       };
       continue;
@@ -1295,6 +1454,13 @@ export function parseExamContent(
       question.explanation = answerKeys.explanations.get(expKeyByPrompt);
     }
 
+    // Gắn thông tin nhóm ngữ liệu chung (groupId, groupTitle, groupContent) nếu câu thuộc câu hỏi chùm
+    if (block.groupId) {
+      question.groupId = block.groupId;
+      if (block.groupTitle) question.groupTitle = block.groupTitle;
+      if (block.groupContent) question.groupContent = block.groupContent;
+    }
+
     questions.push(question);
   }
 
@@ -1424,6 +1590,11 @@ export function parseExamContent(
     it => it.section === 'part3' && (it.validationIssues?.length || 0) > 0
   ).length;
 
+  const detectedGroupIds = new Set(
+    questions.map(q => q.groupId).filter((g): g is string => Boolean(g && g.trim()))
+  );
+  const groupedQuestionsCount = questions.filter(q => Boolean(q.groupId && q.groupId.trim())).length;
+
   return {
     title,
     grade: defaultGrade,
@@ -1448,6 +1619,8 @@ export function parseExamContent(
     detectedSections,
     hasAmbiguousSections,
     sectionsConfirmed: !hasAmbiguousSections,
+    groupPassagesCount: detectedGroupIds.size,
+    groupedQuestionsCount,
     answerTableCandidates: answerKeys.candidates,
     selectedAnswerCandidateId: extraMeta?.selectedAnswerCandidateId,
     hasAmbiguousAnswerMapping,

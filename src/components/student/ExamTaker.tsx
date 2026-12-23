@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import confetti from 'canvas-confetti';
-import { Exam, StudentAnswer, StudentSubmission } from '../../types';
+import { Exam, Question, StudentAnswer, StudentSubmission } from '../../types';
 import {
+  BookOpen,
   Clock,
   Flag,
   AlertCircle,
@@ -12,6 +13,8 @@ import {
   Send,
   ShieldAlert,
   LayoutGrid,
+  PanelRightClose,
+  PanelRightOpen,
 } from 'lucide-react';
 import { ChemRenderer } from '../../utils/chemRenderer';
 import { gradeSubmission } from '../../utils/gradingEngine';
@@ -22,6 +25,10 @@ import {
 } from '../../utils/examSectionGrouping';
 import { ExamQuestionNavigator } from './ExamQuestionNavigator';
 import { normalizeMaxAttempts } from '../../utils/examAttempts';
+import {
+  extractQuestionGroupClusters,
+  hydrateQuestionGroups,
+} from '../../utils/questionGroupHelper';
 
 interface ExamTakerProps {
   exam: Exam;
@@ -81,11 +88,24 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   onFinishExam,
   onExitWithoutSave,
 }) => {
-  const safeQuestions = Array.isArray(exam?.questions) ? exam.questions : [];
+  // Phục hồi đầy đủ ngữ liệu dùng chung (groupContent) cho mọi câu hỏi chùm đọc từ Firestore
+  const safeQuestions = useMemo(
+    () => hydrateQuestionGroups(Array.isArray(exam?.questions) ? exam.questions : []),
+    [exam?.questions]
+  );
+  const hydratedExam = useMemo(
+    () => ({ ...exam, questions: safeQuestions }),
+    [exam, safeQuestions]
+  );
+  const groupClusterMeta = useMemo(
+    () => extractQuestionGroupClusters(safeQuestions),
+    [safeQuestions]
+  );
   const effectiveMaxAttempts = normalizeMaxAttempts(maxAttempts ?? exam?.maxAttempts);
   const currentAttemptNumber =
     typeof attemptNumber === 'number' && attemptNumber >= 1 ? Math.floor(attemptNumber) : 1;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const questionCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Local storage auto-save key (scoped per attempt so retakes generate a fresh attemptId)
   const storageKey = `chemtest_progress_${exam?.id || 'unknown'}_${(studentName || 'student').replace(/\s+/g, '_')}_a${currentAttemptNumber}`;
@@ -197,6 +217,9 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   const [showConfirmExit, setShowConfirmExit] = useState(false);
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  // Trạng thái Thu gọn / Mở rộng ngữ liệu chùm trên Mobile và bật/tắt bảng câu hỏi khi đang xem Split View
+  const [mobilePassageExpanded, setMobilePassageExpanded] = useState(true);
+  const [showDesktopNavInSplit, setShowDesktopNavInSplit] = useState(true);
 
   // Auto-save answers & stable attemptId whenever they change
   useEffect(() => {
@@ -253,36 +276,45 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
 
   const safeIndex = safeQuestions.length > 0 ? Math.min(currentIndex, safeQuestions.length - 1) : 0;
   const currentQuestion = safeQuestions[safeIndex];
-  const currentAnswer = (currentQuestion && answers[currentQuestion.id]) || {
-    questionId: currentQuestion?.id || '',
-    questionType: currentQuestion?.type || 'part1_single_choice',
-  };
+  const activeCluster = groupClusterMeta.clusterByQuestionIndex.get(safeIndex) || null;
+  const isSplitViewActive = Boolean(
+    activeCluster && (activeCluster.groupContent || activeCluster.groupTitle)
+  );
+  const activeGroupId = activeCluster?.groupId || null;
 
-  const handleSelectOption = (optionId: string) => {
+  // Mở rộng lại ngữ liệu trên Mobile khi học sinh chuyển sang nhóm ngữ liệu mới
+  useEffect(() => {
+    if (activeGroupId) {
+      setMobilePassageExpanded(true);
+    }
+  }, [activeGroupId]);
+
+  // Các hàm cập nhật bài làm nhận questionId rõ ràng để học sinh chọn trực tiếp mọi câu con trong Split View
+  const handleSelectOption = (questionId: string, optionId: string) => {
     setAnswers((prev) => ({
       ...prev,
-      [currentQuestion.id]: {
-        ...prev[currentQuestion.id],
-        questionId: currentQuestion.id,
+      [questionId]: {
+        ...prev[questionId],
+        questionId,
         questionType: 'part1_single_choice',
         selectedOptionId: optionId,
       },
     }));
   };
 
-  const handleToggleMultiOption = (optionId: string) => {
+  const handleToggleMultiOption = (questionId: string, optionId: string) => {
     setAnswers((prev) => {
-      const existing = Array.isArray(prev[currentQuestion.id]?.selectedOptionIds)
-        ? prev[currentQuestion.id].selectedOptionIds!
+      const existing = Array.isArray(prev[questionId]?.selectedOptionIds)
+        ? prev[questionId].selectedOptionIds!
         : [];
       const nextIds = existing.includes(optionId)
         ? existing.filter((id) => id !== optionId)
         : [...existing, optionId];
       return {
         ...prev,
-        [currentQuestion.id]: {
-          ...prev[currentQuestion.id],
-          questionId: currentQuestion.id,
+        [questionId]: {
+          ...prev[questionId],
+          questionId,
           questionType: 'part1_multiple_choice',
           selectedOptionIds: nextIds,
           selectedOptionId: nextIds[0],
@@ -291,14 +323,14 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
     });
   };
 
-  const handleSelectStatement = (statementId: string, value: boolean) => {
+  const handleSelectStatement = (questionId: string, statementId: string, value: boolean) => {
     setAnswers((prev) => {
-      const existing = prev[currentQuestion.id]?.selectedStatements || {};
+      const existing = prev[questionId]?.selectedStatements || {};
       return {
         ...prev,
-        [currentQuestion.id]: {
-          ...prev[currentQuestion.id],
-          questionId: currentQuestion.id,
+        [questionId]: {
+          ...prev[questionId],
+          questionId,
           questionType: 'part2_true_false',
           selectedStatements: {
             ...existing,
@@ -309,12 +341,12 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
     });
   };
 
-  const handleTextAnswerChange = (text: string) => {
+  const handleTextAnswerChange = (questionId: string, text: string) => {
     setAnswers((prev) => ({
       ...prev,
-      [currentQuestion.id]: {
-        ...prev[currentQuestion.id],
-        questionId: currentQuestion.id,
+      [questionId]: {
+        ...prev[questionId],
+        questionId,
         questionType: 'part3_short_answer',
         textAnswer: text,
       },
@@ -381,7 +413,7 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   const isUrgent = timeLeftSeconds < 300; // Under 5 mins
 
   // Group questions strictly from real exam structure without mutating questions or numbering
-  const sectionGroups = useMemo(() => groupExamQuestionsBySection(exam), [exam]);
+  const sectionGroups = useMemo(() => groupExamQuestionsBySection(hydratedExam), [hydratedExam]);
 
   const questionSectionMap = useMemo(() => {
     const map = new Map<
@@ -417,10 +449,31 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
 
   const handleNavigateToQuestion = (index: number, fromMobile = false) => {
     if (index < 0 || index >= safeQuestions.length) return;
+    const prevCluster = groupClusterMeta.clusterByQuestionIndex.get(safeIndex);
+    const nextCluster = groupClusterMeta.clusterByQuestionIndex.get(index);
+    const sameGroupJump = Boolean(
+      prevCluster && nextCluster && prevCluster.groupId === nextCluster.groupId
+    );
+
     setCurrentIndex(index);
     if (fromMobile) {
       setMobileNavOpen(false);
     }
+
+    // Nếu nhảy giữa các câu con trong cùng 1 ngữ liệu chùm, cuộn mượt tới đúng thẻ câu con ở cột phải
+    if (sameGroupJump) {
+      const targetQ = safeQuestions[index];
+      if (targetQ) {
+        requestAnimationFrame(() => {
+          questionCardRefs.current[targetQ.id]?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'nearest',
+          });
+        });
+      }
+      return;
+    }
+
     if (scrollContainerRef.current) {
       scrollContainerRef.current.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -455,20 +508,311 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   const currentPartType = currentSecMeta?.partType || currentQuestion.type;
   const currentSectionLabel = currentSecMeta?.title || SHORT_PART_BADGES[currentPartType];
 
-  // Auto-fit Part I options grid: 1 column if any option has a table or long visible text (ignoring base64 img payloads)
-  const hasLongOption = Boolean(
-    currentQuestion.options?.some((opt) => {
-      const raw = opt.text || '';
-      if (/<table\b/i.test(raw) || /^\s*\|.*\|\s*\n\s*\|[\s:|-]+\|/m.test(raw)) return true;
-      const visibleLen = raw
-        .replace(/<img\b[^>]*\/?>/gi, ' [img] ')
-        .replace(/!\[[^\]]*\]\([^)]+\)/g, ' [img] ')
-        .replace(/\$[^$]*\$/g, '123456')
-        .replace(/<[^>]+>/g, '')
-        .trim().length;
-      return visibleLen > 68;
-    })
-  );
+  // Hàm kiểm tra nhanh có phương án dài hoặc chứa bảng để tự động xếp 1 cột cho dễ đọc
+  const checkHasLongOption = (question: Question, forceSingleCol = false): boolean => {
+    if (forceSingleCol) return true;
+    return Boolean(
+      question.options?.some((opt) => {
+        const raw = opt.text || '';
+        if (/<table\b/i.test(raw) || /^\s*\|.*\|\s*\n\s*\|[\s:|-]+\|/m.test(raw)) return true;
+        const visibleLen = raw
+          .replace(/<img\b[^>]*\/?>/gi, ' [img] ')
+          .replace(/!\[[^\]]*\]\([^)]+\)/g, ' [img] ')
+          .replace(/\$[^$]*\$/g, '123456')
+          .replace(/<[^>]+>/g, '')
+          .trim().length;
+        return visibleLen > 68;
+      })
+    );
+  };
+
+  // Hàm render nội dung 1 câu hỏi (dùng chung cho cả chế độ Câu đơn và Câu con bên phải Split View)
+  const renderQuestionCardContent = (
+    question: Question,
+    qIndex: number,
+    opts?: { isGroupedChild?: boolean; compactSingleColOptions?: boolean }
+  ) => {
+    const qAnswer = answers[question.id] || {
+      questionId: question.id,
+      questionType: question.type,
+    };
+    const secMeta = questionSectionMap.get(question.id);
+    const partType = secMeta?.partType || question.type;
+    const sectionLabel = secMeta?.title || SHORT_PART_BADGES[partType];
+    const hasLongOptionForQ = checkHasLongOption(question, Boolean(opts?.compactSingleColOptions));
+    const isGroupedChild = Boolean(opts?.isGroupedChild);
+
+    return (
+      <>
+        {/* Question Metadata Header & Flag Action */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-teal-600 text-white font-bold text-base tabular-nums flex items-center justify-center shrink-0">
+              {qIndex + 1}
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
+                <span className="font-bold text-slate-900 tabular-nums">
+                  Câu {qIndex + 1} / {safeQuestions.length}
+                </span>
+                {!isGroupedChild && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span
+                      className="font-medium text-slate-600 truncate max-w-md"
+                      title={sectionLabel}
+                    >
+                      {sectionLabel}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Flag for Review */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleFlag(question.id);
+            }}
+            className={`min-h-[40px] px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
+              qAnswer.isMarkedForReview
+                ? 'bg-amber-50 text-amber-800 border border-amber-300'
+                : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <Flag
+              className={`w-4 h-4 shrink-0 ${
+                qAnswer.isMarkedForReview
+                  ? 'fill-amber-500 text-amber-600'
+                  : 'text-slate-500'
+              }`}
+            />
+            <span>
+              {qAnswer.isMarkedForReview ? 'Đã đánh dấu' : 'Xem lại'}
+            </span>
+          </button>
+        </div>
+
+        {/* Question Stem (Large, comfortable reading size with ChemRenderer / KaTeX) */}
+        <div className={`${activeTypography.stem} font-medium text-slate-900 break-words`}>
+          <ChemRenderer text={question.content} />
+        </div>
+
+        {/* Diagram / Experiment Image */}
+        {question.imageUrl && (
+          <div className="my-4 rounded-xl overflow-hidden border border-slate-200 bg-slate-50/50 max-w-xl">
+            <img
+              src={question.imageUrl}
+              alt="Hình minh họa câu hỏi"
+              referrerPolicy="no-referrer"
+              className="w-full max-h-[420px] object-contain"
+            />
+          </div>
+        )}
+
+        {/* Answer Input Area */}
+        <div className="pt-1">
+          {/* Part I: Multiple Choice Options (Single or Multi-select) */}
+          {(question.type === 'part1_single_choice' ||
+            question.type === 'part1_multiple_choice') &&
+            question.options &&
+            (() => {
+              const isMulti = question.type === 'part1_multiple_choice';
+              const selectedMulti = Array.isArray(qAnswer.selectedOptionIds)
+                ? qAnswer.selectedOptionIds
+                : [];
+              return (
+                <div className="space-y-3">
+                  <p className="text-sm font-semibold text-slate-600">
+                    {isMulti
+                      ? 'Chọn tất cả các phương án đúng:'
+                      : 'Chọn một phương án đúng nhất:'}
+                  </p>
+                  <div
+                    className={`grid grid-cols-1 ${
+                      hasLongOptionForQ ? '' : 'md:grid-cols-2'
+                    } gap-3`}
+                  >
+                    {question.options.map((opt) => {
+                      const isSelected = isMulti
+                        ? selectedMulti.includes(opt.id)
+                        : qAnswer.selectedOptionId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            if (isGroupedChild && qIndex !== safeIndex) {
+                              setCurrentIndex(qIndex);
+                            }
+                            if (isMulti) {
+                              handleToggleMultiOption(question.id, opt.id);
+                            } else {
+                              handleSelectOption(question.id, opt.id);
+                            }
+                          }}
+                          aria-pressed={isSelected}
+                          className={`w-full text-left p-3.5 sm:p-4 rounded-xl border-2 transition-colors flex items-start gap-3 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1 ${
+                            isSelected
+                              ? 'border-teal-600 bg-teal-50/70'
+                              : 'border-slate-200 hover:border-slate-300 bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <span
+                            className={`w-9 h-9 sm:w-10 sm:h-10 ${
+                              isMulti ? 'rounded-lg' : 'rounded-full'
+                            } flex items-center justify-center font-bold text-base shrink-0 transition-colors ${
+                              isSelected
+                                ? 'bg-teal-600 text-white'
+                                : 'bg-slate-100 text-slate-800 border border-slate-200'
+                            }`}
+                          >
+                            {opt.id}
+                          </span>
+                          <div
+                            className={`flex-1 min-w-0 ${activeTypography.option} font-normal text-slate-900 pt-1 break-words`}
+                          >
+                            <ChemRenderer text={opt.text} />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
+          {/* Part II: 4 True/False Statements */}
+          {question.type === 'part2_true_false' &&
+            question.statements &&
+            (() => {
+              const p2Prog = getQuestionProgress(question, qAnswer);
+              return (
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                    <p className="font-semibold text-slate-600">
+                      Chọn Đúng hoặc Sai cho từng ý dưới đây:
+                    </p>
+                    <span
+                      className={`font-semibold tabular-nums ${
+                        p2Prog.isCompleted
+                          ? 'text-emerald-700'
+                          : p2Prog.isPartial
+                          ? 'text-sky-700'
+                          : 'text-slate-500'
+                      }`}
+                    >
+                      Đã chọn {p2Prog.answeredUnits}/{p2Prog.totalUnits} ý
+                    </span>
+                  </div>
+
+                  <div className="space-y-3">
+                    {question.statements.map((stmt) => {
+                      const val = qAnswer.selectedStatements?.[stmt.id];
+                      return (
+                        <div
+                          key={stmt.id}
+                          className="p-4 rounded-xl border border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                        >
+                          <div className="flex items-start gap-3 flex-1 min-w-0">
+                            <span className="w-9 h-9 rounded-lg bg-white border border-slate-200 text-teal-800 font-bold text-base flex items-center justify-center shrink-0">
+                              {stmt.id}
+                            </span>
+                            <div
+                              className={`flex-1 min-w-0 ${activeTypography.statement} font-normal text-slate-900 pt-1 break-words`}
+                            >
+                              <ChemRenderer text={stmt.statement} />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isGroupedChild && qIndex !== safeIndex) setCurrentIndex(qIndex);
+                                handleSelectStatement(question.id, stmt.id, true);
+                              }}
+                              aria-pressed={val === true}
+                              className={`min-h-[42px] min-w-[76px] px-4 py-2 rounded-lg text-sm font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 ${
+                                val === true
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : 'bg-white text-slate-700 border border-slate-300 hover:bg-emerald-50 hover:border-emerald-400'
+                              }`}
+                            >
+                              Đúng
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isGroupedChild && qIndex !== safeIndex) setCurrentIndex(qIndex);
+                                handleSelectStatement(question.id, stmt.id, false);
+                              }}
+                              aria-pressed={val === false}
+                              className={`min-h-[42px] min-w-[76px] px-4 py-2 rounded-lg text-sm font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 ${
+                                val === false
+                                  ? 'bg-rose-600 text-white shadow-xs'
+                                  : 'bg-white text-slate-700 border border-slate-300 hover:bg-rose-50 hover:border-rose-400'
+                              }`}
+                            >
+                              Sai
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
+          {/* Part III: Short Answer */}
+          {question.type === 'part3_short_answer' &&
+            (() => {
+              const qProg = getQuestionProgress(question, qAnswer);
+              return (
+                <div className="space-y-3">
+                  <label
+                    htmlFor={`short-answer-${question.id}`}
+                    className="block text-sm font-semibold text-slate-700"
+                  >
+                    Nhập kết quả tính toán hoặc câu trả lời ngắn:
+                  </label>
+                  <div className="max-w-lg">
+                    <input
+                      id={`short-answer-${question.id}`}
+                      type="text"
+                      value={qAnswer.textAnswer || ''}
+                      onFocus={() => {
+                        if (isGroupedChild && qIndex !== safeIndex) setCurrentIndex(qIndex);
+                      }}
+                      onChange={(e) => handleTextAnswerChange(question.id, e.target.value)}
+                      placeholder="Nhập đáp án (VD: 4 hoặc 6.72 hoặc 6,72)..."
+                      className={`w-full px-4 py-3.5 ${activeTypography.input} font-semibold rounded-xl border-2 focus:outline-none bg-white transition-colors ${
+                        qProg.invalidInput
+                          ? 'border-amber-500 focus:border-amber-600'
+                          : 'border-slate-300 focus:border-teal-600'
+                      }`}
+                    />
+                    {qProg.invalidInput ? (
+                      <p className="text-sm text-amber-700 font-medium mt-2">
+                        Câu này yêu cầu đáp án dạng số hợp lệ (VD: 4, -2.5 hoặc 6,72).
+                      </p>
+                    ) : (
+                      <p className="text-sm text-slate-500 mt-2">
+                        Hỗ trợ cả dấu chấm (.) và dấu phẩy (,) thập phân. Hệ thống tự động tính sai số cho phép.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-slate-50">
@@ -573,9 +917,13 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
 
       {/* Scrollable Exam Workspace — flex-1 overflow-y-auto prevents header overlap completely */}
       <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto">
-        <div className="max-w-7xl mx-auto w-full px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-12 space-y-5">
-          {/* Mobile Compact Utility Row: Question Navigator Toggle + A-/A+ Font Controls */}
-          <div className="lg:hidden space-y-3">
+        <div
+          className={`${
+            isSplitViewActive ? 'max-w-[1440px]' : 'max-w-7xl'
+          } mx-auto w-full px-4 sm:px-6 lg:px-8 py-5 sm:py-6 pb-12 space-y-5`}
+        >
+          {/* Compact Utility Row: Question Navigator Toggle (mobile/tablet, và luôn hiển thị trên < xl khi bật Split View) */}
+          <div className={`${isSplitViewActive ? 'xl:hidden' : 'lg:hidden'} space-y-3`}>
             <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
               <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50/70">
                 <button
@@ -592,7 +940,9 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
                       Danh sách câu ({totalCompleted}/{safeQuestions.length})
                     </p>
                     <p className="text-xs text-slate-600 truncate">
-                      Câu {safeIndex + 1} · {currentSectionLabel}
+                      {isSplitViewActive && activeCluster
+                        ? `Câu ${activeCluster.startNumber}–${activeCluster.endNumber} (Ngữ liệu chung) · ${currentSectionLabel}`
+                        : `Câu ${safeIndex + 1} · ${currentSectionLabel}`}
                     </p>
                   </div>
                   <span className="inline-flex items-center gap-1 text-xs font-semibold text-teal-700 shrink-0 ml-auto pr-1">
@@ -651,308 +1001,292 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
             </div>
           </div>
 
-          {/* Main 2-Column Exam Layout (Auto-fit Desktop & Mobile) */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left Column: Current Question Card (8 Cols) */}
-            <section className="lg:col-span-8">
-              <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 shadow-xs space-y-6">
-                {/* Question Metadata Header & Flag Action */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <span className="w-10 h-10 rounded-xl bg-teal-600 text-white font-bold text-base tabular-nums flex items-center justify-center shrink-0">
-                      {safeIndex + 1}
+          {/* =====================================================================
+              CHẾ ĐỘ SPLIT VIEW CHO CÂU HỎI CHÙM (ĐGNL / ĐỌC HIỂU / BẢNG SỐ LIỆU)
+              - Desktop (lg+): Cột trái cố định (sticky) cuộn độc lập chứa ngữ liệu dùng chung,
+                cột phải hiển thị danh sách các câu hỏi con thuộc cùng nhóm ngữ liệu.
+              - Mobile (< lg): Ngữ liệu nằm phía trên có nút "Thu gọn / Mở rộng" gọn gàng.
+              ===================================================================== */}
+          {isSplitViewActive && activeCluster ? (() => {
+            const groupCompletedCount = activeCluster.questionIndices.filter((qIdx) => {
+              const q = safeQuestions[qIdx];
+              return q ? getQuestionProgress(q, answers[q.id]).isCompleted : false;
+            }).length;
+
+            return (
+              <div className="space-y-4">
+                {/* Thanh tóm tắt ngữ liệu & nút chuyển nhanh câu con + bật/tắt bảng câu hỏi */}
+                <div className="bg-white border border-slate-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs sm:text-sm min-w-0">
+                    <span className="inline-flex items-center gap-1.5 font-bold text-teal-800">
+                      <BookOpen className="w-4 h-4 text-teal-600 shrink-0" />
+                      <span className="tabular-nums">
+                        Nhóm câu hỏi chùm · Câu {activeCluster.startNumber}–{activeCluster.endNumber}
+                      </span>
                     </span>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm">
-                        <span className="font-bold text-slate-900 tabular-nums">
-                          Câu {safeIndex + 1} / {safeQuestions.length}
-                        </span>
-                        <span aria-hidden="true" className="text-slate-300">·</span>
-                        <span
-                          className="font-medium text-slate-600 truncate max-w-md"
-                          title={currentSectionLabel}
-                        >
-                          {currentSectionLabel}
-                        </span>
-                      </div>
-                    </div>
+                    <span aria-hidden="true" className="text-slate-300">·</span>
+                    <span className="font-medium text-slate-600 tabular-nums">
+                      Đã làm {groupCompletedCount}/{activeCluster.questionIndices.length} câu trong nhóm
+                    </span>
                   </div>
 
-                  {/* Flag for Review */}
-                  <button
-                    type="button"
-                    onClick={() => toggleFlag(currentQuestion.id)}
-                    className={`min-h-[40px] px-3.5 py-2 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
-                      currentAnswer.isMarkedForReview
-                        ? 'bg-amber-50 text-amber-800 border border-amber-300'
-                        : 'bg-slate-50 text-slate-700 border border-slate-200 hover:bg-slate-100'
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeCluster.questionIndices.map((childIdx) => {
+                      const childQ = safeQuestions[childIdx];
+                      if (!childQ) return null;
+                      const prog = getQuestionProgress(childQ, answers[childQ.id]);
+                      const isActiveChild = childIdx === safeIndex;
+                      return (
+                        <button
+                          key={childQ.id}
+                          type="button"
+                          onClick={() => handleNavigateToQuestion(childIdx, false)}
+                          className={`min-w-[36px] h-8 px-2 rounded-lg border text-xs font-bold tabular-nums transition-colors ${
+                            prog.isCompleted
+                              ? isActiveChild
+                                ? 'bg-emerald-600 text-white border-emerald-700 ring-2 ring-teal-500 ring-offset-1'
+                                : 'bg-emerald-500 text-white border-emerald-600 hover:bg-emerald-600'
+                              : isActiveChild
+                              ? 'bg-teal-50 text-teal-800 border-teal-600 ring-2 ring-teal-500/30'
+                              : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {childIdx + 1}
+                        </button>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      onClick={() => setShowDesktopNavInSplit((prev) => !prev)}
+                      className="hidden xl:inline-flex items-center gap-1.5 ml-2 px-3 h-8 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors"
+                      title={showDesktopNavInSplit ? 'Ẩn bảng câu để mở rộng vùng đọc ngữ liệu' : 'Hiện bảng điều hướng câu hỏi'}
+                    >
+                      {showDesktopNavInSplit ? (
+                        <>
+                          <PanelRightClose className="w-3.5 h-3.5 text-slate-500" />
+                          <span>Mở rộng vùng đọc</span>
+                        </>
+                      ) : (
+                        <>
+                          <PanelRightOpen className="w-3.5 h-3.5 text-teal-600" />
+                          <span>Hiện bảng câu</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Khung Split View: Cột trái Ngữ liệu (sticky) | Cột phải Các câu hỏi con | (Tùy chọn) Bảng câu hỏi */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Cột trái: Ngữ liệu dùng chung (sticky + scroll độc lập trên Desktop, thu gọn/mở rộng trên Mobile) */}
+                  <section
+                    aria-label="Ngữ liệu bài đọc dùng chung"
+                    className={`lg:sticky lg:top-4 ${
+                      showDesktopNavInSplit
+                        ? 'lg:col-span-6 xl:col-span-5'
+                        : 'lg:col-span-6'
                     }`}
                   >
-                    <Flag
-                      className={`w-4 h-4 shrink-0 ${
-                        currentAnswer.isMarkedForReview
-                          ? 'fill-amber-500 text-amber-600'
-                          : 'text-slate-500'
-                      }`}
-                    />
-                    <span>
-                      {currentAnswer.isMarkedForReview ? 'Đã đánh dấu xem lại' : 'Đánh dấu xem lại'}
-                    </span>
-                  </button>
-                </div>
-
-                {/* Question Stem (Large, comfortable reading size with ChemRenderer / KaTeX) */}
-                <div className={`${activeTypography.stem} font-medium text-slate-900 break-words`}>
-                  <ChemRenderer text={currentQuestion.content} />
-                </div>
-
-                {/* Diagram / Experiment Image */}
-                {currentQuestion.imageUrl && (
-                  <div className="my-4 rounded-xl overflow-hidden border border-slate-200 bg-slate-50/50 max-w-xl">
-                    <img
-                      src={currentQuestion.imageUrl}
-                      alt="Hình minh họa câu hỏi"
-                      referrerPolicy="no-referrer"
-                      className="w-full max-h-[420px] object-contain"
-                    />
-                  </div>
-                )}
-
-                {/* Answer Input Area */}
-                <div className="pt-1">
-                  {/* Part I: Multiple Choice Options (Single or Multi-select) */}
-                  {(currentQuestion.type === 'part1_single_choice' ||
-                    currentQuestion.type === 'part1_multiple_choice') &&
-                    currentQuestion.options &&
-                    (() => {
-                      const isMulti = currentQuestion.type === 'part1_multiple_choice';
-                      const selectedMulti = Array.isArray(currentAnswer.selectedOptionIds)
-                        ? currentAnswer.selectedOptionIds
-                        : [];
-                      return (
-                        <div className="space-y-3">
-                          <p className="text-sm font-semibold text-slate-600">
-                            {isMulti
-                              ? 'Chọn tất cả các phương án đúng:'
-                              : 'Chọn một phương án đúng nhất:'}
-                          </p>
-                          <div
-                            className={`grid grid-cols-1 ${
-                              hasLongOption ? '' : 'md:grid-cols-2'
-                            } gap-3.5`}
-                          >
-                            {currentQuestion.options.map((opt) => {
-                              const isSelected = isMulti
-                                ? selectedMulti.includes(opt.id)
-                                : currentAnswer.selectedOptionId === opt.id;
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  onClick={() =>
-                                    isMulti
-                                      ? handleToggleMultiOption(opt.id)
-                                      : handleSelectOption(opt.id)
-                                  }
-                                  aria-pressed={isSelected}
-                                  className={`w-full text-left p-4 rounded-xl border-2 transition-colors flex items-start gap-3.5 select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1 ${
-                                    isSelected
-                                      ? 'border-teal-600 bg-teal-50/70'
-                                      : 'border-slate-200 hover:border-slate-300 bg-white hover:bg-slate-50'
-                                  }`}
-                                >
-                                  <span
-                                    className={`w-10 h-10 ${
-                                      isMulti ? 'rounded-lg' : 'rounded-full'
-                                    } flex items-center justify-center font-bold text-base shrink-0 transition-colors ${
-                                      isSelected
-                                        ? 'bg-teal-600 text-white'
-                                        : 'bg-slate-100 text-slate-800 border border-slate-200'
-                                    }`}
-                                  >
-                                    {opt.id}
-                                  </span>
-                                  <div
-                                    className={`flex-1 min-w-0 ${activeTypography.option} font-normal text-slate-900 pt-1.5 break-words`}
-                                  >
-                                    <ChemRenderer text={opt.text} />
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })()}
-
-                  {/* Part II: 4 True/False Statements */}
-                  {currentQuestion.type === 'part2_true_false' &&
-                    currentQuestion.statements &&
-                    (() => {
-                      const p2Prog = getQuestionProgress(currentQuestion, currentAnswer);
-                      return (
-                        <div className="space-y-3.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-                            <p className="font-semibold text-slate-600">
-                              Chọn Đúng hoặc Sai cho từng ý dưới đây:
-                            </p>
-                            <span
-                              className={`font-semibold tabular-nums ${
-                                p2Prog.isCompleted
-                                  ? 'text-emerald-700'
-                                  : p2Prog.isPartial
-                                  ? 'text-sky-700'
-                                  : 'text-slate-500'
-                              }`}
-                            >
-                              Đã chọn {p2Prog.answeredUnits}/{p2Prog.totalUnits} ý
+                    <div className="bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden flex flex-col lg:max-h-[calc(100dvh-8.5rem)]">
+                      <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3 shrink-0">
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold uppercase tracking-wider text-teal-700 flex items-center gap-1.5">
+                            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              Ngữ liệu câu {activeCluster.startNumber}–{activeCluster.endNumber}
                             </span>
-                          </div>
-
-                          <div className="space-y-3">
-                            {currentQuestion.statements.map((stmt) => {
-                              const val = currentAnswer.selectedStatements?.[stmt.id];
-                              return (
-                                <div
-                                  key={stmt.id}
-                                  className="p-4 rounded-xl border border-slate-200 bg-slate-50/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                                >
-                                  <div className="flex items-start gap-3 flex-1 min-w-0">
-                                    <span className="w-9 h-9 rounded-lg bg-white border border-slate-200 text-teal-800 font-bold text-base flex items-center justify-center shrink-0">
-                                      {stmt.id}
-                                    </span>
-                                    <div
-                                      className={`flex-1 min-w-0 ${activeTypography.statement} font-normal text-slate-900 pt-1 break-words`}
-                                    >
-                                      <ChemRenderer text={stmt.statement} />
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSelectStatement(stmt.id, true)}
-                                      aria-pressed={val === true}
-                                      className={`min-h-[42px] min-w-[76px] px-4 py-2 rounded-lg text-sm font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 ${
-                                        val === true
-                                          ? 'bg-emerald-600 text-white shadow-xs'
-                                          : 'bg-white text-slate-700 border border-slate-300 hover:bg-emerald-50 hover:border-emerald-400'
-                                      }`}
-                                    >
-                                      Đúng
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSelectStatement(stmt.id, false)}
-                                      aria-pressed={val === false}
-                                      className={`min-h-[42px] min-w-[76px] px-4 py-2 rounded-lg text-sm font-bold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600 ${
-                                        val === false
-                                          ? 'bg-rose-600 text-white shadow-xs'
-                                          : 'bg-white text-slate-700 border border-slate-300 hover:bg-rose-50 hover:border-rose-400'
-                                      }`}
-                                    >
-                                      Sai
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
+                          </p>
+                          {activeCluster.groupTitle && (
+                            <p className="text-sm font-semibold text-slate-900 mt-0.5 leading-snug">
+                              {activeCluster.groupTitle}
+                            </p>
+                          )}
                         </div>
-                      );
-                    })()}
 
-                  {/* Part III: Short Answer */}
-                  {currentQuestion.type === 'part3_short_answer' &&
-                    (() => {
-                      const qProg = getQuestionProgress(currentQuestion, currentAnswer);
+                        {/* Nút Thu gọn / Mở rộng ngữ liệu chỉ hiện trên Mobile/Tablet (< lg) */}
+                        <button
+                          type="button"
+                          onClick={() => setMobilePassageExpanded((prev) => !prev)}
+                          aria-expanded={mobilePassageExpanded}
+                          className="lg:hidden min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-teal-700 inline-flex items-center gap-1.5 shrink-0"
+                        >
+                          <span>{mobilePassageExpanded ? 'Thu gọn' : 'Mở rộng'}</span>
+                          {mobilePassageExpanded ? (
+                            <ChevronUp className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
+
+                      {/* Nội dung đoạn văn đọc hiểu, bảng số liệu, biểu đồ, hình ảnh, công thức KaTeX */}
+                      <div
+                        className={`${
+                          mobilePassageExpanded ? 'block' : 'hidden lg:block'
+                        } p-5 overflow-y-auto min-h-0 flex-1 ${activeTypography.stem} text-slate-800 break-words`}
+                      >
+                        {activeCluster.groupContent ? (
+                          <ChemRenderer text={activeCluster.groupContent} />
+                        ) : (
+                          <p className="text-sm text-slate-500">
+                            Đọc kỹ chỉ dẫn phía trên để trả lời các câu hỏi bên cạnh.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  </section>
+
+                  {/* Cột phải: Danh sách các câu hỏi con thuộc cùng nhóm ngữ liệu */}
+                  <section
+                    aria-label="Danh sách câu hỏi thuộc ngữ liệu"
+                    className={`space-y-4 ${
+                      showDesktopNavInSplit
+                        ? 'lg:col-span-6 xl:col-span-4'
+                        : 'lg:col-span-6'
+                    }`}
+                  >
+                    {activeCluster.questionIndices.map((childIdx) => {
+                      const childQuestion = safeQuestions[childIdx];
+                      if (!childQuestion) return null;
+                      const isFocusedChild = childIdx === safeIndex;
                       return (
-                        <div className="space-y-3">
-                          <label
-                            htmlFor={`short-answer-${currentQuestion.id}`}
-                            className="block text-sm font-semibold text-slate-700"
-                          >
-                            Nhập kết quả tính toán hoặc câu trả lời ngắn:
-                          </label>
-                          <div className="max-w-lg">
-                            <input
-                              id={`short-answer-${currentQuestion.id}`}
-                              type="text"
-                              value={currentAnswer.textAnswer || ''}
-                              onChange={(e) => handleTextAnswerChange(e.target.value)}
-                              placeholder="Nhập đáp án (VD: 4 hoặc 6.72 hoặc 6,72)..."
-                              className={`w-full px-4 py-3.5 ${activeTypography.input} font-semibold rounded-xl border-2 focus:outline-none bg-white transition-colors ${
-                                qProg.invalidInput
-                                  ? 'border-amber-500 focus:border-amber-600'
-                                  : 'border-slate-300 focus:border-teal-600'
-                              }`}
-                            />
-                            {qProg.invalidInput ? (
-                              <p className="text-sm text-amber-700 font-medium mt-2">
-                                Câu này yêu cầu đáp án dạng số hợp lệ (VD: 4, -2.5 hoặc 6,72).
-                              </p>
-                            ) : (
-                              <p className="text-sm text-slate-500 mt-2">
-                                Hỗ trợ cả dấu chấm (.) và dấu phẩy (,) thập phân. Hệ thống tự động tính sai số cho phép.
-                              </p>
-                            )}
-                          </div>
+                        <div
+                          key={childQuestion.id}
+                          ref={(el) => {
+                            questionCardRefs.current[childQuestion.id] = el;
+                          }}
+                          onClick={() => {
+                            if (childIdx !== safeIndex) setCurrentIndex(childIdx);
+                          }}
+                          className={`bg-white border rounded-2xl p-5 sm:p-6 shadow-xs space-y-5 transition-colors ${
+                            isFocusedChild
+                              ? 'border-teal-500 ring-2 ring-teal-500/15'
+                              : 'border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          {renderQuestionCardContent(childQuestion, childIdx, {
+                            isGroupedChild: true,
+                            compactSingleColOptions: showDesktopNavInSplit,
+                          })}
                         </div>
                       );
-                    })()}
-                </div>
+                    })}
 
-                {/* Bottom Navigation: Prev / Progress / Next */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-5 border-t border-slate-100">
-                  <button
-                    type="button"
-                    disabled={safeIndex === 0}
-                    onClick={() => handleNavigateToQuestion(safeIndex - 1)}
-                    className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 font-semibold text-sm disabled:opacity-40 hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
-                  >
-                    <ChevronLeft className="w-4 h-4 shrink-0" />
-                    <span>Câu trước</span>
-                  </button>
+                    {/* Điều hướng chuyển sang câu / nhóm ngữ liệu trước và tiếp theo */}
+                    <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+                      <button
+                        type="button"
+                        disabled={activeCluster.startIndex === 0}
+                        onClick={() => handleNavigateToQuestion(activeCluster.startIndex - 1)}
+                        className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 font-semibold text-sm disabled:opacity-40 hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <ChevronLeft className="w-4 h-4 shrink-0" />
+                        <span>Phần / Câu trước</span>
+                      </button>
 
-                  <span className="text-sm text-slate-600 font-medium tabular-nums">
-                    Đã hoàn thành{' '}
-                    <strong className="text-teal-700 font-bold">{totalCompleted}</strong> /{' '}
-                    {safeQuestions.length} câu
-                  </span>
+                      <span className="text-xs sm:text-sm text-slate-600 font-medium tabular-nums">
+                        Tổng hoàn thành{' '}
+                        <strong className="text-teal-700 font-bold">{totalCompleted}</strong> /{' '}
+                        {safeQuestions.length} câu
+                      </span>
 
-                  <button
-                    type="button"
-                    disabled={safeIndex === safeQuestions.length - 1}
-                    onClick={() => handleNavigateToQuestion(safeIndex + 1)}
-                    className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-teal-600 text-white font-semibold text-sm disabled:opacity-40 hover:bg-teal-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
-                  >
-                    <span>Câu tiếp theo</span>
-                    <ChevronRight className="w-4 h-4 shrink-0" />
-                  </button>
+                      <button
+                        type="button"
+                        disabled={activeCluster.endIndex >= safeQuestions.length - 1}
+                        onClick={() => handleNavigateToQuestion(activeCluster.endIndex + 1)}
+                        className="min-h-[44px] px-4 py-2.5 rounded-xl bg-teal-600 text-white font-semibold text-sm disabled:opacity-40 hover:bg-teal-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+                      >
+                        <span>Phần / Câu tiếp theo</span>
+                        <ChevronRight className="w-4 h-4 shrink-0" />
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Cột điều hướng câu hỏi bên phải (hiển thị trên xl+ khi người dùng không ẩn) */}
+                  {showDesktopNavInSplit && (
+                    <aside className="hidden xl:block xl:col-span-3 xl:sticky xl:top-4">
+                      <div className="max-h-[calc(100dvh-8.5rem)] overflow-y-auto rounded-2xl">
+                        <ExamQuestionNavigator
+                          sections={sectionGroups}
+                          answers={answers}
+                          currentIndex={safeIndex}
+                          totalQuestions={safeQuestions.length}
+                          totalCompleted={totalCompleted}
+                          totalPartial={totalPartial}
+                          collapsedSections={collapsedSections}
+                          onToggleSectionCollapse={handleToggleSectionCollapse}
+                          onSelectQuestion={(idx) => handleNavigateToQuestion(idx, false)}
+                          onRequestSubmit={() => setShowConfirmSubmit(true)}
+                          onRequestExit={() => setShowConfirmExit(true)}
+                          showActions={true}
+                        />
+                      </div>
+                    </aside>
+                  )}
                 </div>
               </div>
-            </section>
+            );
+          })() : (
+            /* Main 2-Column Exam Layout cho câu hỏi đơn (tương thích ngược 100% với đề cũ) */
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              {/* Left Column: Current Question Card (8 Cols) */}
+              <section className="lg:col-span-8">
+                <div className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-7 shadow-xs space-y-6">
+                  {renderQuestionCardContent(currentQuestion, safeIndex)}
 
-            {/* Right Column: Desktop Sticky Grouped Question Navigator (4 Cols) */}
-            <aside className="hidden lg:block lg:col-span-4 lg:sticky lg:top-6">
-              <div className="max-h-[calc(100dvh-7.5rem)] overflow-y-auto rounded-2xl">
-                <ExamQuestionNavigator
-                  sections={sectionGroups}
-                  answers={answers}
-                  currentIndex={safeIndex}
-                  totalQuestions={safeQuestions.length}
-                  totalCompleted={totalCompleted}
-                  totalPartial={totalPartial}
-                  collapsedSections={collapsedSections}
-                  onToggleSectionCollapse={handleToggleSectionCollapse}
-                  onSelectQuestion={(idx) => handleNavigateToQuestion(idx, false)}
-                  onRequestSubmit={() => setShowConfirmSubmit(true)}
-                  onRequestExit={() => setShowConfirmExit(true)}
-                  showActions={true}
-                />
-              </div>
-            </aside>
-          </div>
+                  {/* Bottom Navigation: Prev / Progress / Next */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-5 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={safeIndex === 0}
+                      onClick={() => handleNavigateToQuestion(safeIndex - 1)}
+                      className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl border border-slate-300 bg-white text-slate-700 font-semibold text-sm disabled:opacity-40 hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <ChevronLeft className="w-4 h-4 shrink-0" />
+                      <span>Câu trước</span>
+                    </button>
+
+                    <span className="text-sm text-slate-600 font-medium tabular-nums">
+                      Đã hoàn thành{' '}
+                      <strong className="text-teal-700 font-bold">{totalCompleted}</strong> /{' '}
+                      {safeQuestions.length} câu
+                    </span>
+
+                    <button
+                      type="button"
+                      disabled={safeIndex === safeQuestions.length - 1}
+                      onClick={() => handleNavigateToQuestion(safeIndex + 1)}
+                      className="min-h-[44px] px-4 sm:px-5 py-2.5 rounded-xl bg-teal-600 text-white font-semibold text-sm disabled:opacity-40 hover:bg-teal-700 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shadow-xs"
+                    >
+                      <span>Câu tiếp theo</span>
+                      <ChevronRight className="w-4 h-4 shrink-0" />
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* Right Column: Desktop Sticky Grouped Question Navigator (4 Cols) */}
+              <aside className="hidden lg:block lg:col-span-4 lg:sticky lg:top-6">
+                <div className="max-h-[calc(100dvh-7.5rem)] overflow-y-auto rounded-2xl">
+                  <ExamQuestionNavigator
+                    sections={sectionGroups}
+                    answers={answers}
+                    currentIndex={safeIndex}
+                    totalQuestions={safeQuestions.length}
+                    totalCompleted={totalCompleted}
+                    totalPartial={totalPartial}
+                    collapsedSections={collapsedSections}
+                    onToggleSectionCollapse={handleToggleSectionCollapse}
+                    onSelectQuestion={(idx) => handleNavigateToQuestion(idx, false)}
+                    onRequestSubmit={() => setShowConfirmSubmit(true)}
+                    onRequestExit={() => setShowConfirmExit(true)}
+                    showActions={true}
+                  />
+                </div>
+              </aside>
+            </div>
+          )}
         </div>
       </div>
 

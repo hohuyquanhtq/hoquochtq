@@ -5,6 +5,7 @@ import type {
   TrueFalseStatement,
 } from '../types';
 import { resolveQuestionPartType } from './examSectionGrouping';
+import { hasGroupedQuestions, shuffleItemsPreservingGroups } from './questionGroupHelper';
 
 export interface ShuffleOptions {
   variantCount: number;
@@ -13,6 +14,8 @@ export interface ShuffleOptions {
   shuffleQuestionsInPart: boolean;
   shufflePart1Options: boolean;
   shufflePart2Statements: boolean;
+  /** Khi bật trên đề có câu hỏi chùm (VD: ĐGNL), giữ nguyên hoàn toàn thứ tự câu hỏi và chỉ đảo đáp án */
+  disableQuestionShuffleForGrouped?: boolean;
 }
 
 export interface ExamHeaderMeta {
@@ -309,17 +312,26 @@ function buildSingleVariant(
   const p2Indexed = grouped.part2.map((q, idx) => ({ q, originalPartIndex: idx + 1 }));
   const p3Indexed = grouped.part3.map((q, idx) => ({ q, originalPartIndex: idx + 1 }));
 
+  const hasAnyGrouped =
+    hasGroupedQuestions(grouped.part1) ||
+    hasGroupedQuestions(grouped.part2) ||
+    hasGroupedQuestions(grouped.part3);
+  const allowQuestionOrderShuffle =
+    options.shuffleQuestionsInPart &&
+    !(options.disableQuestionShuffleForGrouped && hasAnyGrouped);
+
+  // Khi đảo thứ tự câu hỏi trong từng phần, các câu cùng groupId luôn đứng liền kề và giữ nguyên thứ tự nội bộ
   const p1Ordered =
-    options.shuffleQuestionsInPart && p1Indexed.length > 1
-      ? fisherYatesShuffle(p1Indexed, rng)
+    allowQuestionOrderShuffle && p1Indexed.length > 1
+      ? shuffleItemsPreservingGroups(p1Indexed, (entry) => entry.q.groupId, rng)
       : p1Indexed;
   const p2Ordered =
-    options.shuffleQuestionsInPart && p2Indexed.length > 1
-      ? fisherYatesShuffle(p2Indexed, rng)
+    allowQuestionOrderShuffle && p2Indexed.length > 1
+      ? shuffleItemsPreservingGroups(p2Indexed, (entry) => entry.q.groupId, rng)
       : p2Indexed;
   const p3Ordered =
-    options.shuffleQuestionsInPart && p3Indexed.length > 1
-      ? fisherYatesShuffle(p3Indexed, rng)
+    allowQuestionOrderShuffle && p3Indexed.length > 1
+      ? shuffleItemsPreservingGroups(p3Indexed, (entry) => entry.q.groupId, rng)
       : p3Indexed;
 
   const part1Answers: Record<number, string> = {};
@@ -459,8 +471,16 @@ export function countQuestionsRichMediaStats(questions: readonly Question[]): {
     formulaCount += (txt.match(/\$\$[\s\S]+?\$\$|\$[^$\n]+\$|<math\b[^>]*>[\s\S]*?<\/math>/gi) || []).length;
   };
 
+  const seenGroupIds = new Set<string>();
   for (const q of questions) {
     if (q.imageUrl) imageCount += 1;
+    if (q.groupContent) {
+      const gKey = q.groupId || q.id;
+      if (!seenGroupIds.has(gKey)) {
+        seenGroupIds.add(gKey);
+        scanText(q.groupContent);
+      }
+    }
     scanText(q.content);
     q.options?.forEach((o) => scanText(o.text));
     q.statements?.forEach((s) => scanText(s.statement));

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -12,6 +13,54 @@ import {
   getQuestionProgress,
   getSectionProgressSummary,
 } from '../../utils/examSectionGrouping';
+
+type ExamSectionQuestionItem = ExamSectionGroup['items'][number];
+
+type NavigatorItemRun =
+  | { kind: 'standalone'; key: string; items: ExamSectionQuestionItem[] }
+  | {
+      kind: 'group';
+      key: string;
+      groupId: string;
+      groupTitle?: string;
+      items: ExamSectionQuestionItem[];
+    };
+
+/**
+ * Gom các câu liên tiếp có cùng groupId thành từng cụm trực quan trên bảng điều hướng
+ * nhưng vẫn giữ nguyên đánh số câu liên tục 1..N (VD: 1..120 của đề ĐGNL).
+ */
+function buildNavigatorRuns(items: ExamSectionQuestionItem[]): NavigatorItemRun[] {
+  const runs: NavigatorItemRun[] = [];
+  for (const item of items) {
+    const gid = item.question.groupId?.trim();
+    const prev = runs[runs.length - 1];
+    if (gid) {
+      if (prev && prev.kind === 'group' && prev.groupId === gid) {
+        prev.items.push(item);
+      } else {
+        runs.push({
+          kind: 'group',
+          key: `grp_${gid}_${item.index}`,
+          groupId: gid,
+          groupTitle: item.question.groupTitle,
+          items: [item],
+        });
+      }
+    } else {
+      if (prev && prev.kind === 'standalone') {
+        prev.items.push(item);
+      } else {
+        runs.push({
+          kind: 'standalone',
+          key: `std_${item.index}`,
+          items: [item],
+        });
+      }
+    }
+  }
+  return runs;
+}
 
 interface ExamQuestionNavigatorProps {
   sections: ExamSectionGroup[];
@@ -180,85 +229,146 @@ export const ExamQuestionNavigator: React.FC<ExamQuestionNavigatorProps> = ({
                 </span>
               </button>
 
-              {/* Question Number Grid */}
-              {!isCollapsed && (
-                <div className="p-2.5 grid grid-cols-6 gap-1.5 bg-white">
-                  {section.items.map(item => {
-                    const ans = answers[item.question.id];
-                    const progress = getQuestionProgress(item.question, ans);
-                    const isCurrent = item.index === currentIndex;
+              {/* Question Number Grid (gom khung nhẹ cho câu hỏi chùm, giữ nguyên đánh số liên tục 1..N) */}
+              {!isCollapsed && (() => {
+                const renderQuestionButton = (item: ExamSectionQuestionItem) => {
+                  const ans = answers[item.question.id];
+                  const progress = getQuestionProgress(item.question, ans);
+                  const isCurrent = item.index === currentIndex;
 
-                    let btnClass =
-                      'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70';
+                  let btnClass =
+                    'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200/70';
 
-                    if (progress.isCompleted) {
-                      btnClass = progress.isFlagged
-                        ? 'bg-emerald-500 text-white border-amber-400 font-bold hover:bg-emerald-600'
-                        : 'bg-emerald-500 text-white border-emerald-600 font-bold hover:bg-emerald-600';
-                    } else if (progress.isPartial) {
-                      btnClass = progress.isFlagged
-                        ? 'bg-amber-50 text-amber-900 border-amber-400 font-bold hover:bg-amber-100'
-                        : 'bg-sky-50 text-sky-800 border-sky-300 font-semibold hover:bg-sky-100';
-                    } else if (progress.isFlagged) {
-                      btnClass =
-                        'bg-amber-100 text-amber-950 border-amber-400 font-bold hover:bg-amber-200';
-                    } else if (isCurrent) {
-                      btnClass =
-                        'bg-blue-50 text-blue-700 border-blue-500 font-bold';
-                    }
+                  if (progress.isCompleted) {
+                    btnClass = progress.isFlagged
+                      ? 'bg-emerald-500 text-white border-amber-400 font-bold hover:bg-emerald-600'
+                      : 'bg-emerald-500 text-white border-emerald-600 font-bold hover:bg-emerald-600';
+                  } else if (progress.isPartial) {
+                    btnClass = progress.isFlagged
+                      ? 'bg-amber-50 text-amber-900 border-amber-400 font-bold hover:bg-amber-100'
+                      : 'bg-sky-50 text-sky-800 border-sky-300 font-semibold hover:bg-sky-100';
+                  } else if (progress.isFlagged) {
+                    btnClass =
+                      'bg-amber-100 text-amber-950 border-amber-400 font-bold hover:bg-amber-200';
+                  } else if (isCurrent) {
+                    btnClass =
+                      'bg-blue-50 text-blue-700 border-blue-500 font-bold';
+                  }
 
-                    if (isCurrent) {
-                      btnClass += ' ring-2 ring-blue-600 ring-offset-1 shadow-xs';
-                    }
+                  if (isCurrent) {
+                    btnClass += ' ring-2 ring-blue-600 ring-offset-1 shadow-xs';
+                  }
 
-                    let statusDesc = 'Chưa làm';
-                    if (progress.isCompleted) {
-                      statusDesc = 'Đã hoàn thành';
-                    } else if (progress.isPartial) {
-                      statusDesc = `Chưa hoàn thành (${progress.answeredUnits}/${progress.totalUnits} ý)`;
-                    } else if (progress.invalidInput) {
-                      statusDesc = 'Chưa hợp lệ';
-                    }
-                    if (progress.isFlagged) {
-                      statusDesc += ' • Đánh dấu xem lại';
-                    }
+                  let statusDesc = 'Chưa làm';
+                  if (progress.isCompleted) {
+                    statusDesc = 'Đã hoàn thành';
+                  } else if (progress.isPartial) {
+                    statusDesc = `Chưa hoàn thành (${progress.answeredUnits}/${progress.totalUnits} ý)`;
+                  } else if (progress.invalidInput) {
+                    statusDesc = 'Chưa hợp lệ';
+                  }
+                  if (progress.isFlagged) {
+                    statusDesc += ' • Đánh dấu xem lại';
+                  }
 
-                    return (
-                      <button
-                        key={item.question.id}
-                        type="button"
-                        onClick={() => onSelectQuestion(item.index)}
-                        title={`Câu ${item.questionNumber} (${section.title}) — ${statusDesc}`}
-                        aria-label={`Câu ${item.questionNumber}, ${section.title}, ${statusDesc}`}
-                        aria-current={isCurrent ? 'step' : undefined}
-                        className={`relative h-9 rounded-lg border text-xs flex items-center justify-center transition-all select-none ${btnClass}`}
-                      >
-                        <span>{item.questionNumber}</span>
+                  return (
+                    <button
+                      key={item.question.id}
+                      type="button"
+                      onClick={() => onSelectQuestion(item.index)}
+                      title={`Câu ${item.questionNumber} (${section.title}) — ${statusDesc}`}
+                      aria-label={`Câu ${item.questionNumber}, ${section.title}, ${statusDesc}`}
+                      aria-current={isCurrent ? 'step' : undefined}
+                      className={`relative h-9 rounded-lg border text-xs tabular-nums flex items-center justify-center transition-all select-none ${btnClass}`}
+                    >
+                      <span>{item.questionNumber}</span>
 
-                        {/* Review Flag Indicator */}
-                        {progress.isFlagged && (
-                          <span
-                            className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-400 border border-white flex items-center justify-center shadow-2xs"
-                            aria-hidden="true"
-                          >
-                            <Flag className="w-2 h-2 fill-amber-950 text-amber-950" />
-                          </span>
-                        )}
+                      {/* Review Flag Indicator */}
+                      {progress.isFlagged && (
+                        <span
+                          className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-400 border border-white flex items-center justify-center shadow-2xs"
+                          aria-hidden="true"
+                        >
+                          <Flag className="w-2 h-2 fill-amber-950 text-amber-950" />
+                        </span>
+                      )}
 
-                        {/* Partial Part II progress indicator */}
-                        {progress.isPartial && (
-                          <span
-                            className="absolute bottom-0.5 right-0.5 text-[8px] leading-none font-bold text-sky-700"
-                            aria-hidden="true"
-                          >
-                            {progress.answeredUnits}/{progress.totalUnits}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+                      {/* Partial Part II progress indicator */}
+                      {progress.isPartial && (
+                        <span
+                          className="absolute bottom-0.5 right-0.5 text-[8px] leading-none font-bold text-sky-700"
+                          aria-hidden="true"
+                        >
+                          {progress.answeredUnits}/{progress.totalUnits}
+                        </span>
+                      )}
+                    </button>
+                  );
+                };
+
+                const hasGroupedInSection = section.items.some((it) => Boolean(it.question.groupId?.trim()));
+                if (!hasGroupedInSection) {
+                  return (
+                    <div className="p-2.5 grid grid-cols-6 gap-1.5 bg-white">
+                      {section.items.map(renderQuestionButton)}
+                    </div>
+                  );
+                }
+
+                const runs = buildNavigatorRuns(section.items);
+                let groupCounter = 0;
+
+                return (
+                  <div className="p-2.5 space-y-2 bg-white">
+                    {runs.map((run) => {
+                      if (run.kind === 'standalone') {
+                        return (
+                          <div key={run.key} className="grid grid-cols-6 gap-1.5">
+                            {run.items.map(renderQuestionButton)}
+                          </div>
+                        );
+                      }
+
+                      groupCounter += 1;
+                      const firstNum = run.items[0]?.questionNumber ?? 1;
+                      const lastNum = run.items[run.items.length - 1]?.questionNumber ?? firstNum;
+                      const isGroupActive = run.items.some((it) => it.index === currentIndex);
+                      const completedInRun = run.items.filter(
+                        (it) => getQuestionProgress(it.question, answers[it.question.id]).isCompleted
+                      ).length;
+
+                      return (
+                        <div
+                          key={run.key}
+                          className={`rounded-xl border p-2 space-y-1.5 transition-colors ${
+                            isGroupActive
+                              ? 'border-teal-400 bg-teal-50/50'
+                              : 'border-teal-200/80 bg-teal-50/25'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5 px-0.5 text-[10px]">
+                            <span
+                              className="inline-flex items-center gap-1 font-bold text-teal-800 truncate"
+                              title={run.groupTitle || `Ngữ liệu ${groupCounter}`}
+                            >
+                              <BookOpen className="w-3 h-3 shrink-0 text-teal-600" />
+                              <span className="truncate">
+                                Ngữ liệu {groupCounter} · Câu {firstNum}–{lastNum}
+                              </span>
+                            </span>
+                            <span className="font-mono font-semibold tabular-nums text-teal-700 shrink-0">
+                              {completedInRun}/{run.items.length}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-6 gap-1.5">
+                            {run.items.map(renderQuestionButton)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           );
         })}

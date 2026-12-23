@@ -41,6 +41,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useModalBack } from '../../hooks/useNavigationHistory';
+import { shuffleItemsPreservingGroups } from '../../utils/questionGroupHelper';
 
 export type ExamPickerTab = 'matrix' | 'flexible';
 
@@ -107,6 +108,16 @@ function createEmptyLevelCounts(): LevelCounts {
 }
 
 export function shuffleQuestionsList<T>(items: T[]): T[] {
+  const hasGroup = items.some((item) => {
+    const gid = (item as { groupId?: unknown } | null)?.groupId;
+    return typeof gid === 'string' && gid.trim().length > 0;
+  });
+  if (hasGroup) {
+    return shuffleItemsPreservingGroups(
+      items,
+      (item) => (item as { groupId?: string } | null)?.groupId
+    );
+  }
   const copy = [...items];
   for (let i = copy.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));

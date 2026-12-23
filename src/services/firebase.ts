@@ -26,6 +26,12 @@ import {
   Unsubscribe,
   Firestore,
 } from 'firebase/firestore';
+import {
+  getStorage,
+  ref as storageRef,
+  uploadString,
+  getDownloadURL,
+} from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { Exam, Question, StudentSubmission, SubmissionSnapshotRecord } from '../types';
 import {
@@ -46,6 +52,12 @@ import {
   getCachedExamByCode,
   saveExamToLocalStorageCache,
 } from '../utils/examLocalCache';
+import {
+  compactQuestionGroupsForFirestore,
+  estimateExamFirestoreSize,
+  FIRESTORE_DOC_LIMIT_BYTES,
+  hydrateQuestionGroups,
+} from '../utils/questionGroupHelper';
 
 function cleanEnvStr(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -425,6 +437,10 @@ export function sanitizeQuestionForStudent(q: Question): Question {
   if (safeQ.part) sanitized.part = safeQ.part;
   if (safeQ.sectionTitle) sanitized.sectionTitle = safeQ.sectionTitle;
   if (safeQ.partTitle) sanitized.partTitle = safeQ.partTitle;
+  // Giữ nguyên thông tin nhóm câu hỏi chùm (ngữ liệu dùng chung) cho màn hình làm bài của học sinh
+  if (safeQ.groupId) sanitized.groupId = safeQ.groupId;
+  if (safeQ.groupTitle) sanitized.groupTitle = safeQ.groupTitle;
+  if (safeQ.groupContent) sanitized.groupContent = safeQ.groupContent;
 
   if (Array.isArray(safeQ.options)) {
     sanitized.options = safeQ.options
@@ -459,10 +475,41 @@ export function sanitizeQuestionForStudent(q: Question): Question {
 }
 
 /**
+ * Tải ảnh base64 trích xuất từ file Word lên Firebase Storage để tránh phình dung lượng document Firestore (> 1 MiB).
+ * Nếu dự án chưa bật Storage hoặc bị từ chối quyền, tự động trả về null để fallback an toàn sang ảnh nén nhẹ.
+ */
+export async function uploadExamImageToFirebaseStorage(
+  dataUrl: string,
+  imageHash: string,
+  examId?: string
+): Promise<string | null> {
+  if (firebaseInitError || !app || !resolvedConfig.storageBucket) return null;
+  const user = auth?.currentUser;
+  if (!user) return null;
+  if (!/^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(dataUrl)) return null;
+
+  try {
+    const mimeMatch = dataUrl.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,/);
+    const rawExt = (mimeMatch?.[1] || 'jpeg').toLowerCase();
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt.replace(/[^a-z0-9]/g, '') || 'jpg';
+    const safeExam = (examId || 'shared').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    const safeHash = (imageHash || `${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+    const storage = getStorage(app, `gs://${resolvedConfig.storageBucket.replace(/^gs:\/\//, '')}`);
+    const fileRef = storageRef(storage, `exam_media/${user.uid}/${safeExam}/${safeHash}.${ext}`);
+    await uploadString(fileRef, dataUrl, 'data_url');
+    return await getDownloadURL(fileRef);
+  } catch (err) {
+    console.warn('[HQTest Storage] Không thể tải ảnh lên Firebase Storage, dùng fallback ảnh nén:', err);
+    return null;
+  }
+}
+
+/**
  * Produces a student-safe exam object with zero answer keys or solutions.
+ * Đồng thời tự động phục hồi (hydrate) ngữ liệu dùng chung cho các câu hỏi chùm.
  */
 export function sanitizeExamForStudent(exam: Exam): Exam {
-  const rawQuestions = Array.isArray(exam?.questions) ? exam.questions : [];
+  const rawQuestions = hydrateQuestionGroups(Array.isArray(exam?.questions) ? exam.questions : []);
   const safeQuestions = rawQuestions.filter((q) => q && typeof q === 'object').map(sanitizeQuestionForStudent);
 
   const cleanPublicCode = normalizePublicExamCode(exam?.publicCode);
@@ -728,12 +775,17 @@ export async function syncExamToFirestore(
     typeof exam.openAt === 'string' && exam.openAt.trim() ? exam.openAt.trim().slice(0, 64) : undefined;
   const safeCloseAt =
     typeof exam.closeAt === 'string' && exam.closeAt.trim() ? exam.closeAt.trim().slice(0, 64) : undefined;
-  // Chuẩn hóa mảng câu hỏi nhúng trực tiếp trong 1 document duy nhất (giữ nguyên 3 phần + công thức KaTeX,
-  // loại bỏ trường tạm rawSourceText để giảm dung lượng document dưới giới hạn 1MB của Firestore)
-  const safeQuestions: Question[] = (exam.questions || []).slice(0, 200).map((q) => {
+  // Chuẩn hóa mảng câu hỏi nhúng trực tiếp trong 1 document duy nhất (giữ nguyên 3 phần + công thức KaTeX + câu hỏi chùm,
+  // loại bỏ trường tạm rawSourceText và chỉ lưu groupContent 1 lần ở câu đầu tiên mỗi nhóm để tiết kiệm ~75% dung lượng Firestore)
+  const cleanedQuestions: Question[] = (exam.questions || []).slice(0, 200).map((q) => {
     const { rawSourceText: _dropRaw, ...rest } = q;
     return stripUndefinedDeep(rest) as Question;
   });
+  const safeQuestions: Question[] = compactQuestionGroupsForFirestore(cleanedQuestions);
+  const docSizeReport = estimateExamFirestoreSize({ questions: safeQuestions });
+  if (docSizeReport.estimatedBytes >= FIRESTORE_DOC_LIMIT_BYTES - 8192) {
+    return { synced: false, reason: 'document_too_large' };
+  }
   const safeDurationMinutes = Math.max(1, Math.min(600, Math.round(Number(exam.durationMinutes) || 45)));
   const safeTotalQuestions = Math.max(0, Math.min(200, safeQuestions.length));
   const safeTotalScore = Math.max(
@@ -902,9 +954,12 @@ export async function syncExamToFirestore(
     answerReviewEnabledAt: resolvedEnabledAt,
     showAnswersAfterSubmit: resolvedAllowAnswerReview,
   });
+  const compactPublicQuestions = masterPayload.isPublished
+    ? compactQuestionGroupsForFirestore(sanitized.questions)
+    : [];
   const publicPayload = stripUndefinedDeep({
     ...sanitized,
-    questions: masterPayload.isPublished ? sanitized.questions : [],
+    questions: compactPublicQuestions,
     ownerId: targetOwnerId,
     createdAt: safeCreatedAt,
     updatedAt: nowIso,
@@ -989,7 +1044,10 @@ export async function fetchTeacherExamsFromFirestore(uid: string): Promise<Exam[
     const snap = await getDocs(q);
     return snap.docs.map((d) => {
       const data = d.data() as Exam;
-      return data;
+      return {
+        ...data,
+        questions: hydrateQuestionGroups(data.questions),
+      };
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'exams');

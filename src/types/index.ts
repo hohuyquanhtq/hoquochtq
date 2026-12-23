@@ -352,6 +352,11 @@ export interface Question {
   createdAt: string;
   updatedAt: string;
   
+  // Câu hỏi chùm dùng chung ngữ liệu (Đọc hiểu, bảng số liệu, biểu đồ — ĐGNL ĐHQG TP.HCM)
+  groupId?: string;           // Mã nhóm câu hỏi chùm, VD: "group_1", "group_2"
+  groupTitle?: string;        // Chỉ dẫn/tiêu đề nhóm, VD: "Dựa vào thông tin dưới đây để trả lời các câu từ 51 đến 54:"
+  groupContent?: string;      // Nội dung ngữ liệu chung (HTML/Markdown: đoạn văn, <table>, <img>, KaTeX)
+
   // Trạng thái kiểm tra (cho parser)
   parseStatus?: 'verified' | 'needs_review' | 'error';
   parseWarning?: string;
@@ -368,6 +373,14 @@ export interface Question {
   sectionTitle?: string;
   partTitle?: string;
   rawSourceText?: string;
+}
+
+export interface QuestionGroupPassage {
+  id: string;                 // Mã nhóm (trùng với Question.groupId)
+  title?: string;             // Chỉ dẫn của nhóm câu hỏi
+  content: string;            // Nội dung ngữ liệu chung (HTML/Markdown/KaTeX)
+  rangeStart?: number;        // Số thứ tự câu bắt đầu (nếu nhận diện được)
+  rangeEnd?: number;          // Số thứ tự câu kết thúc (nếu nhận diện được)
 }
 
 export interface Folder {
@@ -539,6 +552,9 @@ export interface SubmissionQuestionSnapshot {
   type: QuestionType;
   content: string;
   imageUrl?: string;
+  groupId?: string;
+  groupTitle?: string;
+  groupContent?: string;
   options?: MultipleChoiceOption[];
   correctOptionId?: string;
   correctOptionIds?: string[];
@@ -755,6 +771,10 @@ export interface ParsedExamResult {
   // Equation & OMML Parse Diagnostics
   equationWarnings?: string[];
   unsupportedEquationCount?: number;
+
+  // Thống kê câu hỏi chùm dùng chung ngữ liệu (ĐGNL)
+  groupPassagesCount?: number;
+  groupedQuestionsCount?: number;
 }
 
 declare global {

@@ -67,6 +67,7 @@ import {
   getCachedExamByCode,
   saveExamToLocalStorageCache,
 } from '../utils/examLocalCache';
+import { hydrateQuestionGroups } from '../utils/questionGroupHelper';
 
 export interface TeacherWorkspaceData {
   questions: Question[];
@@ -173,6 +174,7 @@ export async function fetchTeacherWorkspaceFromFirestore(
         ...raw,
         id: d.id,
         examId: raw.examId || d.id,
+        questions: hydrateQuestionGroups(raw.questions),
         folderId: normalizeFolderId(raw.folderId),
         ownerId: raw.ownerId || uid,
         createdBy: raw.createdBy || raw.authorId || raw.ownerId || uid,
@@ -344,6 +346,7 @@ export async function fetchExamsByFolderFromFirestore(
         ...raw,
         id: d.id,
         examId: raw.examId || d.id,
+        questions: hydrateQuestionGroups(raw.questions),
         folderId: normalizeFolderId(raw.folderId),
         ownerId: raw.ownerId || uid,
         createdBy: raw.createdBy || raw.authorId || raw.ownerId || uid,
@@ -1063,7 +1066,10 @@ export async function fetchStudentWorkspaceFromFirestore(
           const localCached = getCachedExamByCode(examCode, { authScope: uid });
           if (localCached && localCached.exam.isPublished) {
             assignedExams.push({
-              exam: localCached.exam,
+              exam: {
+                ...localCached.exam,
+                questions: hydrateQuestionGroups(localCached.exam.questions),
+              },
               classCode: meta.classCode,
               className: meta.className,
               ownerId: localCached.ownerId || meta.ownerId,
@@ -1703,6 +1709,7 @@ export async function fetchCityPublicExams(options?: { forceRefresh?: boolean })
         ...raw,
         id: d.id,
         examId: raw.examId || d.id,
+        questions: hydrateQuestionGroups(raw.questions),
         share_status: 'city_public' as const,
       } satisfies Exam;
     })
@@ -1735,6 +1742,7 @@ export async function fetchCityExamsForSuperAdmin(options?: { forceRefresh?: boo
         ...raw,
         id: d.id,
         examId: raw.examId || d.id,
+        questions: hydrateQuestionGroups(raw.questions),
         share_status: 'pending_review',
       });
     });
@@ -1744,6 +1752,7 @@ export async function fetchCityExamsForSuperAdmin(options?: { forceRefresh?: boo
         ...raw,
         id: d.id,
         examId: raw.examId || d.id,
+        questions: hydrateQuestionGroups(raw.questions),
         share_status: 'city_public',
       });
     });
