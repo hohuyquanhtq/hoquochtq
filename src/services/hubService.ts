@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import {
   db,
+  EXTERNAL_HUB_SYNC_ENABLED,
   getActiveHubDb,
   hubInitError,
   stripUndefinedDeep,
@@ -581,7 +582,7 @@ export async function fetchHubClassesByOwner(
   ownerId: string,
   teacherEmail?: string
 ): Promise<Classroom[]> {
-  if (hubInitError || !ownerId) return [];
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError || !ownerId) return [];
 
   const classMap = new Map<string, Classroom>();
   const classesCol = collection(getActiveHubDb(), HUB_CLASSES_COLLECTION);
@@ -631,7 +632,7 @@ export async function fetchHubLearningProfilesByClassCodes(
   classCodes: string[],
   ownerId?: string
 ): Promise<HubLearningProfile[]> {
-  if (hubInitError) return [];
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError) return [];
 
   const normalizedCodes = Array.from(
     new Set(classCodes.map((c) => normalizeHubClassCode(c)).filter(Boolean))
@@ -687,7 +688,7 @@ export async function syncClassroomToHub(
   ownerId: string,
   ownerEmail?: string
 ): Promise<boolean> {
-  if (hubInitError || !ownerId) return false;
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError || !ownerId) return false;
   const normalizedCode = normalizeHubClassCode(cls.classCode);
   if (!normalizedCode) return false;
 
@@ -725,7 +726,7 @@ export async function syncClassroomToHub(
 }
 
 export async function deleteClassroomFromHub(cls: Classroom): Promise<boolean> {
-  if (hubInitError) return false;
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError) return false;
   const normalizedCode = normalizeHubClassCode(cls.classCode);
   const candidateIds = Array.from(new Set([cls.id, normalizedCode].filter(Boolean)));
   let deleted = false;
@@ -1086,7 +1087,7 @@ export async function fetchStudentHubProfilesByUid(
   studentUid: string,
   studentEmail?: string
 ): Promise<HubLearningProfile[]> {
-  if (hubInitError || (!studentUid && !studentEmail)) return [];
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError || (!studentUid && !studentEmail)) return [];
 
   const profilesCol = collection(getActiveHubDb(), HUB_LEARNING_PROFILES_COLLECTION);
   const found = new Map<string, HubLearningProfile>();
@@ -1347,7 +1348,7 @@ export async function syncAndLinkStudentWithHubByEmail(params: {
   updateHqTestUserDoc?: boolean;
 }): Promise<HubStudentLinkMatch> {
   const normalizedEmail = normalizeHubEmail(params.email);
-  if (hubInitError || !params.uid || !normalizedEmail) {
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError || !params.uid || !normalizedEmail) {
     return { matched: false, activatedHubDocs: 0, previouslyPending: false };
   }
 
@@ -1683,7 +1684,7 @@ export async function syncAndLinkStudentWithHubByEmail(params: {
 export async function fetchAllHubStudentDirectoryForAdmin(): Promise<
   Record<string, AdminHubStudentDirectoryEntry>
 > {
-  if (hubInitError) return {};
+  if (!EXTERNAL_HUB_SYNC_ENABLED || hubInitError) return {};
   const activeHubDb = getActiveHubDb();
   const directory: Record<string, AdminHubStudentDirectoryEntry> = {};
 

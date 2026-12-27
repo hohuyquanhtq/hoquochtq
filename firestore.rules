@@ -1689,165 +1689,22 @@ service cloud.firestore {
         );
     }
 
+    // =========================================================================
+    // EXTERNAL HTQ CHEMISTRY HUB COLLECTIONS — DISABLED / LOCKED DOWN
+    // Chặn hoàn toàn mọi truy vấn đọc/ghi tới các collection chia sẻ với
+    // nguồn bên ngoài (htq-chem-hub / long-factor-lk4jk) để bảo vệ quota & dữ liệu HQTest.
+    // Các lớp học & danh sách học sinh nội bộ HQTest sử dụng `classes`, `classJoinCodes`, `classEnrollments`.
+    // =========================================================================
     match /hub_classes/{classId} {
-      allow get: if isValidId(classId) && isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-        || isActiveStudent()
-      );
-      allow list: if isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && resource.data.ownerId == request.auth.uid)
-      );
-      allow create: if isValidId(classId)
-        && (isActiveTeacher() || isAdmin())
-        && isValidHubClass(incoming())
-        && incoming().id == classId
-        && (incoming().ownerId == request.auth.uid || isAdmin())
-        && incoming().serverUpdatedAt == request.time;
-      allow update: if isValidId(classId)
-        && (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
-        && isValidHubClass(incoming())
-        && incoming().id == existing().id
-        && incoming().ownerId == existing().ownerId
-        && incoming().serverUpdatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'teacherId', 'ownerEmail', 'teacherName', 'school',
-          'className', 'classCode', 'description', 'assignedExamCodes', 'students',
-          'isActive', 'updatedAt', 'serverUpdatedAt'
-        ]);
-      allow delete: if isValidId(classId) && (
-        isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-      );
+      allow read, write: if false;
     }
 
     match /hub_students/{studentDocId} {
-      allow get: if isValidId(studentDocId) && isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-        || existing().studentUid == request.auth.uid
-        || existing().uid == request.auth.uid
-        || isStudentEmailMatch(existing())
-      );
-      allow list: if isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && resource.data.ownerId == request.auth.uid)
-        || resource.data.studentUid == request.auth.uid
-        || resource.data.uid == request.auth.uid
-        || isStudentEmailMatch(resource.data)
-      );
-      allow create: if isValidId(studentDocId)
-        && (isActiveTeacher() || isAdmin())
-        && isValidHubStudent(incoming())
-        && (!('id' in incoming()) || incoming().id == studentDocId)
-        && (!('ownerId' in incoming()) || incoming().ownerId == request.auth.uid || isAdmin())
-        && incoming().serverUpdatedAt == request.time;
-      allow update: if isValidId(studentDocId)
-        && isSignedIn()
-        && isValidHubStudent(incoming())
-        && incoming().classCode == existing().classCode
-        && incoming().serverUpdatedAt == request.time
-        && (
-          (
-            (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'studentUid', 'hqtestUid', 'email', 'studentEmail',
-              'name', 'studentName', 'fullName', 'classId', 'className',
-              'studentCode', 'stt', 'status', 'syncStatus', 'activationStatus', 'isActivated',
-              'ownerId', 'teacherId', 'activatedAt', 'updatedAt', 'serverUpdatedAt'
-            ])
-          )
-          || (
-            isActiveStudent()
-            && isStudentEmailMatch(existing())
-            && (!('studentUid' in existing()) || existing().studentUid == '' || existing().studentUid == request.auth.uid)
-            && (!('uid' in existing()) || existing().uid == '' || existing().uid == request.auth.uid)
-            && incoming().uid == request.auth.uid
-            && incoming().studentUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'studentUid', 'hqtestUid', 'email', 'studentEmail',
-              'status', 'syncStatus', 'activationStatus', 'isActivated',
-              'activatedAt', 'updatedAt', 'serverUpdatedAt'
-            ])
-          )
-        );
-      allow delete: if isValidId(studentDocId) && (
-        isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-      );
+      allow read, write: if false;
     }
 
     match /hub_learning_profiles/{profileId} {
-      allow get: if isValidId(profileId) && isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-        || existing().studentUid == request.auth.uid
-        || isStudentEmailMatch(existing())
-      );
-      allow list: if isSignedIn() && (
-        isAdmin()
-        || (isActiveTeacher() && resource.data.ownerId == request.auth.uid)
-        || resource.data.studentUid == request.auth.uid
-        || isStudentEmailMatch(resource.data)
-      );
-      allow create: if isValidId(profileId)
-        && isSignedIn()
-        && isValidHubLearningProfile(incoming())
-        && incoming().id == profileId
-        && incoming().serverUpdatedAt == request.time
-        && (
-          isAdmin()
-          || (isActiveTeacher() && incoming().ownerId == request.auth.uid)
-          || (isActiveStudent() && incoming().studentUid == request.auth.uid)
-        );
-      allow update: if isValidId(profileId)
-        && isSignedIn()
-        && isValidHubLearningProfile(incoming())
-        && incoming().id == existing().id
-        && incoming().classCode == existing().classCode
-        && incoming().stt == existing().stt
-        && incoming().serverUpdatedAt == request.time
-        && (
-          (
-            (isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'classId', 'className', 'studentCode', 'uid', 'studentUid', 'hqtestUid', 'studentId',
-              'studentName', 'fullName', 'studentEmail', 'status', 'syncStatus', 'hubStatusLabel', 'activatedAt',
-              'ownerId', 'teacherId', 'xp', 'playgroundCount', 'playgroundScore',
-              'wrongTopics', 'badges', 'testResults', 'aiLearningPath', 'mergedFromIds',
-              'updatedAt', 'serverUpdatedAt'
-            ])
-          )
-          || (
-            isActiveStudent()
-            && existing().studentUid == request.auth.uid
-            && incoming().studentUid == existing().studentUid
-            && incoming().xp >= existing().xp
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'hqtestUid', 'hubStatusLabel', 'activatedAt',
-              'testResults', 'xp', 'playgroundCount', 'playgroundScore',
-              'wrongTopics', 'badges', 'aiLearningPath', 'studentEmail',
-              'status', 'syncStatus', 'updatedAt', 'serverUpdatedAt'
-            ])
-          )
-          || (
-            isActiveStudent()
-            && isStudentEmailMatch(existing())
-            && (!('studentUid' in existing()) || existing().studentUid == '' || existing().studentUid == request.auth.uid)
-            && incoming().studentUid == request.auth.uid
-            && incoming().studentId == request.auth.uid
-            && incoming().xp >= existing().xp
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'uid', 'studentUid', 'hqtestUid', 'studentId', 'studentEmail',
-              'status', 'syncStatus', 'hubStatusLabel', 'activatedAt',
-              'testResults', 'xp', 'playgroundCount', 'playgroundScore',
-              'wrongTopics', 'badges', 'aiLearningPath', 'mergedFromIds',
-              'updatedAt', 'serverUpdatedAt'
-            ])
-          )
-        );
-      allow delete: if isValidId(profileId) && (
-        isAdmin() || (isActiveTeacher() && existing().ownerId == request.auth.uid)
-      );
+      allow read, write: if false;
     }
   }
 }

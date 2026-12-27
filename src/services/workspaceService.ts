@@ -68,6 +68,7 @@ import {
   saveExamToLocalStorageCache,
 } from '../utils/examLocalCache';
 import { hydrateQuestionGroups } from '../utils/questionGroupHelper';
+import { logQuotaCheck } from '../utils/quotaLogger';
 
 export interface TeacherWorkspaceData {
   questions: Question[];
@@ -97,10 +98,11 @@ function safeDocId(raw: string): string {
 // TEACHER ISOLATED WORKSPACE OPERATIONS (ownerId == uid)
 // ============================================================================
 
-const WORKSPACE_COLLECTION_LIMIT = 1000;
-const WORKSPACE_SUBMISSIONS_LIMIT = 500;
+const WORKSPACE_COLLECTION_LIMIT = 500;
+const WORKSPACE_SUBMISSIONS_LIMIT = 300;
 const inFlightTeacherWorkspaces = new Map<string, Promise<TeacherWorkspaceData>>();
 const inFlightStudentWorkspaces = new Map<string, Promise<StudentWorkspaceData>>();
+const inFlightCloudAudit = new Map<string, Promise<LegacyCloudAuditResult>>();
 
 export async function fetchTeacherWorkspaceFromFirestore(
   uid: string,
@@ -123,7 +125,10 @@ export async function fetchTeacherWorkspaceFromFirestore(
   const scopeKey = `teacher_ws:${uid}:${options?.isAdmin ? 'admin' : 'std'}`;
   if (!options?.forceRefresh) {
     const cached = getCachedValue<TeacherWorkspaceData>(scopeKey);
-    if (cached) return cached;
+    if (cached) {
+      logQuotaCheck('CACHE_HIT', `teacher_ws:${uid}`);
+      return cached;
+    }
   }
 
   const inflight = inFlightTeacherWorkspaces.get(scopeKey);
@@ -159,6 +164,20 @@ export async function fetchTeacherWorkspaceFromFirestore(
       getDocs(query(collection(db, 'subjects'), where('ownerId', '==', uid), limit(200))).catch(() => null),
       fetchHubClassesByOwner(uid, teacherEmail).catch(() => [] as Classroom[]),
     ]);
+    logQuotaCheck('FS_READ_QUERY', `teacherWorkspace(${uid})`, {
+      docs:
+        qSnap.size +
+        fSnap.size +
+        eSnap.size +
+        sSnap.size +
+        cSnap.size +
+        enSnap.size +
+        uSnap.size +
+        (subSnap?.size || 0),
+      questions: qSnap.size,
+      exams: eSnap.size,
+      submissions: sSnap.size,
+    });
 
   const submissions = sSnap.docs
     .map((d) => {
@@ -315,7 +334,10 @@ export async function fetchFoldersByParentFromFirestore(
 ): Promise<Folder[]> {
   if (firebaseInitError || !uid) return [];
   const targetParent = normalizeParentId(parentId);
-  const fSnap = await getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid)));
+  const fSnap = await getDocs(
+    query(collection(db, 'folders'), where('ownerId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))
+  );
+  logQuotaCheck('FS_READ_QUERY', 'folders (by parent)', { docs: fSnap.size });
   return fSnap.docs
     .map((d) => {
       const raw = d.data() as Folder;
@@ -338,7 +360,10 @@ export async function fetchExamsByFolderFromFirestore(
 ): Promise<Exam[]> {
   if (firebaseInitError || !uid) return [];
   const targetFolder = normalizeFolderId(folderId);
-  const eSnap = await getDocs(query(collection(db, 'exams'), where('ownerId', '==', uid)));
+  const eSnap = await getDocs(
+    query(collection(db, 'exams'), where('ownerId', '==', uid), limit(WORKSPACE_COLLECTION_LIMIT))
+  );
+  logQuotaCheck('FS_READ_QUERY', 'exams (by folder)', { docs: eSnap.size });
   return eSnap.docs
     .map((d) => {
       const raw = d.data() as Exam;
@@ -980,7 +1005,10 @@ export async function fetchStudentWorkspaceFromFirestore(
   const cacheKey = `student_ws:${uid}`;
   if (!options?.forceRefresh) {
     const cached = getCachedValue<StudentWorkspaceData>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      logQuotaCheck('CACHE_HIT', cacheKey);
+      return cached;
+    }
   }
 
   const inflight = inFlightStudentWorkspaces.get(cacheKey);
@@ -1002,6 +1030,11 @@ export async function fetchStudentWorkspaceFromFirestore(
       getDocs(query(collection(db, 'submissions'), where('studentId', '==', uid), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
       fetchStudentHubProfilesByUid(uid, normalizedEmail).catch(() => [] as HubLearningProfile[]),
     ]);
+    logQuotaCheck('FS_READ_QUERY', `studentWorkspace(${uid})`, {
+      docs: enSnap.size + subSnap.size,
+      enrollments: enSnap.size,
+      submissions: subSnap.size,
+    });
 
   const localEnrollments = enSnap.docs.map((d) => ({
     ...(d.data() as ClassEnrollment),
@@ -1209,9 +1242,13 @@ export async function fetchAllUsersForAdmin(options?: { forceRefresh?: boolean }
   const cacheKey = 'admin_users:all';
   if (!options?.forceRefresh) {
     const cached = getCachedValue<User[]>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      logQuotaCheck('CACHE_HIT', cacheKey);
+      return cached;
+    }
   }
   const snap = await getDocs(query(collection(db, 'users'), limit(1000)));
+  logQuotaCheck('FS_READ_QUERY', 'users (admin)', { docs: snap.size });
   const users = snap.docs
     .map((d) => {
       const raw = d.data() as Record<string, unknown>;
@@ -1548,6 +1585,9 @@ export async function fetchCitySharedQuestions(options?: {
           limit(WORKSPACE_COLLECTION_LIMIT)
         );
     const snap = await getDocs(qRef);
+    logQuotaCheck('FS_READ_QUERY', `questions (city_shared:${isSuperAdmin ? 'admin' : 'pub'})`, {
+      docs: snap.size,
+    });
     const statusWeight: Record<QuestionCityStatus, number> = {
       pending: 0,
       approved: 1,
@@ -1702,6 +1742,7 @@ export async function fetchCityPublicExams(options?: { forceRefresh?: boolean })
   const snap = await getDocs(
     query(collection(db, 'exams'), where('share_status', '==', 'city_public'), limit(WORKSPACE_SUBMISSIONS_LIMIT))
   );
+  logQuotaCheck('FS_READ_QUERY', 'exams (city_public)', { docs: snap.size });
   const result = snap.docs
     .map((d) => {
       const raw = d.data() as Exam;
@@ -1734,6 +1775,9 @@ export async function fetchCityExamsForSuperAdmin(options?: { forceRefresh?: boo
       getDocs(query(collection(db, 'exams'), where('share_status', '==', 'pending_review'), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
       getDocs(query(collection(db, 'exams'), where('share_status', '==', 'city_public'), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
     ]);
+    logQuotaCheck('FS_READ_QUERY', 'exams (city_admin)', {
+      docs: pendingSnap.size + publicSnap.size,
+    });
 
     const mergedMap = new Map<string, Exam>();
     pendingSnap.docs.forEach((d) => {
@@ -1843,23 +1887,52 @@ export interface LegacyCloudAuditResult {
   allSubmissions: StudentSubmission[];
 }
 
-export async function fetchCloudAuditDataForAdmin(): Promise<LegacyCloudAuditResult> {
+export async function fetchCloudAuditDataForAdmin(options?: {
+  forceRefresh?: boolean;
+}): Promise<LegacyCloudAuditResult> {
   if (firebaseInitError || !auth.currentUser) {
     return { allExams: [], allQuestions: [], allFolders: [], allSubmissions: [] };
   }
-  const [eSnap, qSnap, fSnap, sSnap] = await Promise.all([
-    getDocs(collection(db, 'exams')),
-    getDocs(collection(db, 'questions')),
-    getDocs(collection(db, 'folders')),
-    getDocs(collection(db, 'submissions')),
-  ]);
+  const cacheKey = 'admin_cloud_audit:all';
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<LegacyCloudAuditResult>(cacheKey);
+    if (cached) {
+      logQuotaCheck('CACHE_HIT', cacheKey);
+      return cached;
+    }
+  }
+  const inflight = inFlightCloudAudit.get(cacheKey);
+  if (inflight) return inflight;
 
-  return {
-    allExams: eSnap.docs.map((d) => d.data() as Exam),
-    allQuestions: qSnap.docs.map((d) => d.data() as Question),
-    allFolders: fSnap.docs.map((d) => d.data() as Folder),
-    allSubmissions: sSnap.docs.map((d) => d.data() as StudentSubmission),
-  };
+  const task = (async (): Promise<LegacyCloudAuditResult> => {
+    const [eSnap, qSnap, fSnap, sSnap] = await Promise.all([
+      getDocs(query(collection(db, 'exams'), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'questions'), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'folders'), limit(WORKSPACE_COLLECTION_LIMIT))),
+      getDocs(query(collection(db, 'submissions'), limit(WORKSPACE_SUBMISSIONS_LIMIT))),
+    ]);
+    logQuotaCheck('FS_READ_QUERY', 'adminCloudAudit (bounded)', {
+      docs: eSnap.size + qSnap.size + fSnap.size + sSnap.size,
+      exams: eSnap.size,
+      questions: qSnap.size,
+      folders: fSnap.size,
+      submissions: sSnap.size,
+    });
+
+    const result: LegacyCloudAuditResult = {
+      allExams: eSnap.docs.map((d) => d.data() as Exam),
+      allQuestions: qSnap.docs.map((d) => d.data() as Question),
+      allFolders: fSnap.docs.map((d) => d.data() as Folder),
+      allSubmissions: sSnap.docs.map((d) => d.data() as StudentSubmission),
+    };
+    setCachedValue(cacheKey, result, DIRECTORY_CACHE_TTL_MS, { memoryOnly: true });
+    return result;
+  })().finally(() => {
+    inFlightCloudAudit.delete(cacheKey);
+  });
+
+  inFlightCloudAudit.set(cacheKey, task);
+  return task;
 }
 
 export async function assignLegacyRecordToTeacher(params: {

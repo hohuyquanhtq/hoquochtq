@@ -221,8 +221,30 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
   const [mobilePassageExpanded, setMobilePassageExpanded] = useState(true);
   const [showDesktopNavInSplit, setShowDesktopNavInSplit] = useState(true);
 
-  // Auto-save answers & stable attemptId whenever they change
+  const latestTimeLeftRef = useRef(timeLeftSeconds);
+  latestTimeLeftRef.current = timeLeftSeconds;
+
+  // Auto-save answers immediately to localStorage (ZERO Firestore writes while taking exam)
   useEffect(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          storageKey,
+          JSON.stringify({
+            attemptId,
+            startedAt,
+            answers,
+            timeLeftSeconds: latestTimeLeftRef.current,
+            timestamp: Date.now(),
+          })
+        );
+      }
+    } catch {}
+  }, [attemptId, startedAt, answers, storageKey]);
+
+  // Periodically snapshot remaining time every 15s (avoid serializing all answers every 1s)
+  useEffect(() => {
+    if (timeLeftSeconds <= 0 || timeLeftSeconds % 15 !== 0) return;
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(
@@ -237,7 +259,7 @@ export const ExamTaker: React.FC<ExamTakerProps> = ({
         );
       }
     } catch {}
-  }, [attemptId, startedAt, answers, timeLeftSeconds, storageKey]);
+  }, [timeLeftSeconds, attemptId, startedAt, answers, storageKey]);
 
   // Anti-cheat tab switch monitoring
   useEffect(() => {

@@ -6,6 +6,8 @@
 
 import { GoogleGenAI } from '@google/genai';
 import { ExtractedAnswerItem } from './types';
+import { getCachedValue, setCachedValue } from '../firestoreCache';
+import { logQuotaCheck } from '../quotaLogger';
 
 interface AiAnswerResult {
   part1?: { questionNumber: number; answer: 'A' | 'B' | 'C' | 'D' }[];
@@ -13,14 +15,40 @@ interface AiAnswerResult {
   part3?: { questionNumber: number; answer: string }[];
 }
 
-export async function deepScanWithGemini(
-  snippetText: string,
-  missingContext?: string
-): Promise<{
+type DeepScanResult = {
   aiPart1: ExtractedAnswerItem[];
   aiPart2: ExtractedAnswerItem[];
   aiPart3: ExtractedAnswerItem[];
-}> {
+};
+
+const DEEP_SCAN_CACHE_TTL_MS = 30 * 60 * 1000;
+const DEEP_SCAN_COOLDOWN_MS = 60 * 1000;
+let deepScanCooldownUntil = 0;
+
+function sanitizeSnippetForGemini(raw: string): string {
+  return (raw || '')
+    .replace(/!\[[^\]]*\]\(data:image\/[^)]+\)/gi, ' ')
+    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .slice(0, 12000);
+}
+
+function hashSnippet(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+export async function deepScanWithGemini(
+  snippetText: string,
+  missingContext?: string
+): Promise<DeepScanResult> {
   const apiKey =
     (typeof process !== 'undefined' ? process.env?.GEMINI_API_KEY : undefined) ||
     (typeof window !== 'undefined' ? (window as unknown as { GEMINI_API_KEY?: string }).GEMINI_API_KEY : '') ||
@@ -31,8 +59,25 @@ export async function deepScanWithGemini(
     return { aiPart1: [], aiPart2: [], aiPart3: [] };
   }
 
+  const cleanedSnippet = sanitizeSnippetForGemini(snippetText);
+  if (!cleanedSnippet) {
+    return { aiPart1: [], aiPart2: [], aiPart3: [] };
+  }
+
+  const cacheKey = `ai_deepscan:${hashSnippet(`${missingContext || ''}|${cleanedSnippet}`)}`;
+  const cached = getCachedValue<DeepScanResult>(cacheKey);
+  if (cached) {
+    logQuotaCheck('AI_CACHE_HIT', 'deepScanWithGemini', { chars: cleanedSnippet.length });
+    return cached;
+  }
+
+  if (Date.now() < deepScanCooldownUntil) {
+    return { aiPart1: [], aiPart2: [], aiPart3: [] };
+  }
+
   try {
     const ai = new GoogleGenAI({ apiKey });
+    logQuotaCheck('AI_REQUEST', 'deepScanWithGemini', { chars: cleanedSnippet.length });
 
     const systemPrompt = `Bạn là trợ lý trích xuất đáp án đề thi trắc nghiệm theo Chương trình GDPT 2018.
 NHIỆM VỤ: Chỉ trích xuất ĐÁP ÁN CÓ TRONG ĐOẠN VĂN BẢN ĐƯỢC CUNG CẤP.
@@ -45,7 +90,7 @@ Quy chuẩn:
 
     const userPrompt = `Dưới đây là phần văn bản chứa đáp án:${missingContext ? `\n(Ghi chú cần tìm bổ sung: ${missingContext})` : ''}
 --- VĂN BẢN ---
-${snippetText}
+${cleanedSnippet}
 --- HẾT ---
 
 Hãy trích xuất bảng đáp án theo đúng định dạng JSON.`;
@@ -107,8 +152,11 @@ Hãy trích xuất bảng đáp án theo đúng định dạng JSON.`;
       teacherVerified: false,
     }));
 
-    return { aiPart1, aiPart2, aiPart3 };
+    const finalResult: DeepScanResult = { aiPart1, aiPart2, aiPart3 };
+    setCachedValue(cacheKey, finalResult, DEEP_SCAN_CACHE_TTL_MS);
+    return finalResult;
   } catch (err) {
+    deepScanCooldownUntil = Date.now() + DEEP_SCAN_COOLDOWN_MS;
     console.warn('Gemini Deep Scan fallback encountered error:', err);
     return { aiPart1: [], aiPart2: [], aiPart3: [] };
   }

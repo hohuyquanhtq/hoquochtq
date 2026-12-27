@@ -173,12 +173,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setTimeout(() => setStatusMsg(null), 4000);
   };
 
-  const loadAdminData = useCallback(async () => {
+  const loadAdminData = useCallback(async (forceRefresh = false) => {
     setIsLoadingUsers(true);
     try {
       const [users, audit, hubDir] = await Promise.all([
-        fetchAllUsersForAdmin(),
-        fetchCloudAuditDataForAdmin(),
+        fetchAllUsersForAdmin({ forceRefresh }),
+        fetchCloudAuditDataForAdmin({ forceRefresh }),
         fetchAllHubStudentDirectoryForAdmin().catch(
           () => ({} as Record<string, AdminHubStudentDirectoryEntry>)
         ),
@@ -189,8 +189,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const firstActiveTeacher = users.find(
         (u) => u.role === 'teacher' && isApprovedAccountStatus(u.status)
       );
-      if (firstActiveTeacher && !selectedTeacherUidForLegacy) {
-        setSelectedTeacherUidForLegacy(firstActiveTeacher.uid || firstActiveTeacher.id);
+      if (firstActiveTeacher) {
+        setSelectedTeacherUidForLegacy((prev) => prev || firstActiveTeacher.uid || firstActiveTeacher.id);
       }
     } catch (err) {
       showStatus(
@@ -200,7 +200,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setIsLoadingUsers(false);
     }
-  }, [selectedTeacherUidForLegacy]);
+  }, []);
 
   useEffect(() => {
     void loadAdminData();

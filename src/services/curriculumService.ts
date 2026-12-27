@@ -3,6 +3,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   query,
   where,
   setDoc,
@@ -48,6 +49,7 @@ import {
   removeCachedValue,
   setCachedValue,
 } from '../utils/firestoreCache';
+import { logQuotaCheck } from '../utils/quotaLogger';
 
 const CURRICULUM_CONFIG_DOC_ID = 'global';
 const CACHE_TTL_MS = EXAM_LOOKUP_CACHE_TTL_MS; // 20 minutes
@@ -215,6 +217,7 @@ export async function fetchCurriculumConfigFromFirestore(
   }
   try {
     const snap = await getDoc(doc(db, 'curriculumConfig', CURRICULUM_CONFIG_DOC_ID));
+    logQuotaCheck('FS_READ_DOC', `curriculumConfig/${CURRICULUM_CONFIG_DOC_ID}`, { exists: snap.exists() });
     const value = snap.exists() ? (snap.data() as CurriculumConfig) : null;
     cachedConfig = { fetchedAt: Date.now(), value };
     setCachedValue(sessionKey, { value }, CACHE_TTL_MS);
@@ -292,8 +295,9 @@ export async function fetchCurriculumLessonsBySubjectGrade(
     try {
       // Single-field where query avoids missing composite index errors in Firestore
       const snap = await getDocs(
-        query(collection(db, 'curriculumLessons'), where('subjectId', '==', subjectId))
+        query(collection(db, 'curriculumLessons'), where('subjectId', '==', subjectId), limit(500))
       );
+      logQuotaCheck('FS_READ_QUERY', `curriculumLessons (subject=${subjectId})`, { docs: snap.size });
       allForSubject = sortCurriculumLessons(
         snap.docs.map((d) => {
           const raw = d.data() as CurriculumLesson;
@@ -319,10 +323,21 @@ export async function fetchCurriculumLessonsBySubjectGrade(
   });
 }
 
-export async function fetchAllCurriculumLessonsForAdmin(): Promise<CurriculumLesson[]> {
+export async function fetchAllCurriculumLessonsForAdmin(
+  options?: { forceRefresh?: boolean }
+): Promise<CurriculumLesson[]> {
   if (firebaseInitError || !auth.currentUser) return [];
+  const sessionKey = 'curriculum_lessons:admin_all';
+  if (!options?.forceRefresh) {
+    const cached = getCachedValue<CurriculumLesson[]>(sessionKey);
+    if (cached) {
+      logQuotaCheck('CACHE_HIT', sessionKey);
+      return cached;
+    }
+  }
   try {
-    const snap = await getDocs(collection(db, 'curriculumLessons'));
+    const snap = await getDocs(query(collection(db, 'curriculumLessons'), limit(1500)));
+    logQuotaCheck('FS_READ_QUERY', 'curriculumLessons (admin_all)', { docs: snap.size });
     const items = sortCurriculumLessons(
       snap.docs.map((d) => {
         const raw = d.data() as CurriculumLesson;
@@ -345,6 +360,7 @@ export async function fetchAllCurriculumLessonsForAdmin(): Promise<CurriculumLes
     grouped.forEach((list, subId) => {
       subjectLessonsCache.set(subId, { fetchedAt: now, lessons: list });
     });
+    setCachedValue(sessionKey, items, CACHE_TTL_MS);
     return items;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'curriculumLessons');

@@ -133,6 +133,15 @@ function buildFirestoreQuestionDocument(q: Question, ownerId: string): Record<st
 }
 
 export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore {
+  const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes server-side cache to avoid re-scanning Firestore on every filter/page click
+  let questionsCache: { data: Question[]; exp: number } | null = null;
+  let usersCache: { data: User[]; exp: number } | null = null;
+  let lessonsCache: { data: CurriculumLesson[]; exp: number } | null = null;
+
+  const invalidateQuestionsCache = () => {
+    questionsCache = null;
+  };
+
   return {
     verifyIdToken: (token) => verifyFirebaseIdToken(token),
 
@@ -189,25 +198,33 @@ export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore 
     },
 
     async listAllQuestions(bearerToken) {
+      if (questionsCache && questionsCache.exp > Date.now()) {
+        return questionsCache.data;
+      }
       const docs = await firestoreListCollection<Question>('questions', {
         bearerToken,
-        maxDocs: 15000,
+        maxDocs: 3000,
       });
-      return docs.map((d) => {
+      const mapped = docs.map((d) => {
         const { __docId, ...rest } = d;
         return {
           ...rest,
           id: rest.id || __docId,
         } as Question;
       });
+      questionsCache = { data: mapped, exp: Date.now() + CACHE_TTL_MS };
+      return mapped;
     },
 
     async listAllUsers(bearerToken) {
+      if (usersCache && usersCache.exp > Date.now()) {
+        return usersCache.data;
+      }
       const docs = await firestoreListCollection<Record<string, unknown>>('users', {
         bearerToken,
-        maxDocs: 5000,
+        maxDocs: 2000,
       });
-      return docs.map((raw) => {
+      const mapped = docs.map((raw) => {
         const uid = String(raw.uid || raw.__docId || '');
         return {
           id: uid,
@@ -223,15 +240,20 @@ export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore 
           updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined,
         } satisfies User;
       });
+      usersCache = { data: mapped, exp: Date.now() + CACHE_TTL_MS };
+      return mapped;
     },
 
     async listAllCurriculumLessons(bearerToken) {
+      if (lessonsCache && lessonsCache.exp > Date.now()) {
+        return lessonsCache.data;
+      }
       try {
         const docs = await firestoreListCollection<CurriculumLesson>('curriculumLessons', {
           bearerToken,
-          maxDocs: 5000,
+          maxDocs: 2000,
         });
-        return docs.map((d) => {
+        const mapped = docs.map((d) => {
           const { __docId, ...rest } = d;
           return {
             ...rest,
@@ -239,6 +261,8 @@ export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore 
             lessonId: rest.lessonId || rest.id || __docId,
           } as CurriculumLesson;
         });
+        lessonsCache = { data: mapped, exp: Date.now() + CACHE_TTL_MS };
+        return mapped;
       } catch {
         return [];
       }
@@ -261,6 +285,7 @@ export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore 
         bearerToken,
         serverTimestampFields: ['serverCreatedAt', 'serverUpdatedAt'],
       });
+      invalidateQuestionsCache();
     },
 
     async updateQuestionFields(questionId, fields, hasServerCreatedAt, bearerToken) {
@@ -272,10 +297,12 @@ export function createFirestoreAdminQuestionBankStore(): AdminQuestionBankStore 
         bearerToken,
         serverTimestampFields: tsFields,
       });
+      invalidateQuestionsCache();
     },
 
     async deleteQuestion(questionId, bearerToken) {
       await firestoreDeleteDoc('questions', safeDocId(questionId), { bearerToken });
+      invalidateQuestionsCache();
     },
 
     async saveAuditLog(log, bearerToken) {

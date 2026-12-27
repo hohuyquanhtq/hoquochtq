@@ -106,12 +106,12 @@ export const CurriculumCatalogManager: React.FC<CurriculumCatalogManagerProps> =
   const activeSeriesValue =
     seriesInput === '__custom__' ? customSeriesInput.trim() : seriesInput.trim();
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (forceRefresh = false) => {
     setIsLoading(true);
     try {
       const [cfg, lessons] = await Promise.all([
-        fetchCurriculumConfigFromFirestore(true),
-        fetchAllCurriculumLessonsForAdmin(),
+        fetchCurriculumConfigFromFirestore(forceRefresh),
+        fetchAllCurriculumLessonsForAdmin({ forceRefresh }),
       ]);
       setConfig(cfg);
       if (cfg) {

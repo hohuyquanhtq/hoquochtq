@@ -17,6 +17,7 @@ import {
   sanitizeSensitiveLogText,
 } from '../lib/firebase-admin.ts';
 import { createVercelHandler } from '../server/vercelAdapter.ts';
+import { enforceApiOriginGuard } from '../server/originGuard.ts';
 
 type ServerlessReq = IncomingMessage & {
   body?: unknown;
@@ -59,7 +60,6 @@ function getRouteTable(): Record<string, (req: ApiRequest) => Promise<ApiRespons
     '/api/gemini/classify-levels': handleClassifyCognitiveLevels,
     '/api/gemini/explain': handleExplainChemistryQuestion,
     '/api/ai/learning-path': handleGenerateLearningPath,
-    '/api/hub/learning-path': handleGenerateLearningPath,
     '/api/learning-path': handleGenerateLearningPath,
     '/api/gemini/learning-path': handleGenerateLearningPath,
   };
@@ -121,16 +121,14 @@ function sendJson(
 }
 
 export default async function handler(req: ServerlessReq, res: ServerlessRes): Promise<void> {
+  if (enforceApiOriginGuard(req, res)) {
+    return;
+  }
+
   const method = (req.method || 'GET').toUpperCase();
   const routePath = resolveApiRoutePath(req);
 
   try {
-    if (method === 'OPTIONS') {
-      res.setHeader('Allow', 'GET, POST, HEAD, OPTIONS');
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
 
     if (routePath === '/api/health') {
       if (method !== 'GET' && method !== 'HEAD') {

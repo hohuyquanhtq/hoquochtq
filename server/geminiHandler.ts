@@ -1,4 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { verifyFirebaseIdToken } from './firebaseServerAuth.ts';
 
 type CognitiveLevel = 'nhan_biet' | 'thong_hieu' | 'van_dung' | 'van_dung_cao';
 
@@ -31,12 +32,36 @@ function getServerGeminiClient(): GoogleGenAI | null {
 
 interface HttpRequestLike {
   method?: string;
+  headers?: Record<string, string | string[] | undefined>;
   body?: unknown;
 }
 
 interface HttpResponseLike {
   status: number;
   body: Record<string, unknown>;
+}
+
+function extractBearerToken(headers?: Record<string, string | string[] | undefined>): string | null {
+  if (!headers) return null;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'authorization') {
+      const raw = Array.isArray(v) ? v[0] : v;
+      const match = typeof raw === 'string' ? raw.match(/^Bearer\s+(.+)$/i) : null;
+      return match ? match[1].trim() : null;
+    }
+  }
+  return null;
+}
+
+function stripNoisyContent(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/!\[[^\]]*\]\(data:image\/[^)]+\)/gi, ' [ảnh] ')
+    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, '[ảnh]')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }
 
 /**
@@ -49,6 +74,12 @@ export async function handleClassifyCognitiveLevels(
 ): Promise<HttpResponseLike> {
   if ((req.method || 'GET').toUpperCase() !== 'POST') {
     return { status: 405, body: { error: 'Method Not Allowed' } };
+  }
+
+  const token = extractBearerToken(req.headers);
+  const caller = token ? await verifyFirebaseIdToken(token).catch(() => null) : null;
+  if (!caller) {
+    return { status: 401, body: { error: 'Yêu cầu đăng nhập để sử dụng tính năng AI.' } };
   }
 
   const ai = getServerGeminiClient();
@@ -82,7 +113,7 @@ export async function handleClassifyCognitiveLevels(
     .map((item) => ({
       id: typeof item.id === 'string' ? item.id.slice(0, 120) : '',
       type: typeof item.type === 'string' ? item.type.slice(0, 40) : '',
-      content: typeof item.content === 'string' ? item.content.replace(/<[^>]+>/g, ' ').trim().slice(0, 500) : '',
+      content: stripNoisyContent(item.content, 400),
     }))
     .filter((item) => item.id && item.content);
 
@@ -173,6 +204,12 @@ export async function handleExplainChemistryQuestion(
     return { status: 405, body: { error: 'Method Not Allowed' } };
   }
 
+  const token = extractBearerToken(req.headers);
+  const caller = token ? await verifyFirebaseIdToken(token).catch(() => null) : null;
+  if (!caller) {
+    return { status: 401, body: { error: 'Yêu cầu đăng nhập để tạo lời giải AI.' } };
+  }
+
   const ai = getServerGeminiClient();
   if (!ai) {
     return {
@@ -196,15 +233,16 @@ export async function handleExplainChemistryQuestion(
   }
 
   try {
+    const cleanContent = stripNoisyContent(body.content, 1600);
     const optionsLine = Array.isArray(body.options) && body.options.length > 0
-      ? `Các phương án: ${body.options.map((o) => `${o.id}. ${o.text}`).join('; ')}`
+      ? `Các phương án: ${body.options.slice(0, 6).map((o) => `${o.id}. ${stripNoisyContent(o.text, 300)}`).join('; ')}`
       : '';
     const statementsLine = Array.isArray(body.statements) && body.statements.length > 0
-      ? `Mệnh đề: ${body.statements.map((s) => `${s.id}) ${s.statement}`).join('; ')}`
+      ? `Mệnh đề: ${body.statements.slice(0, 6).map((s) => `${s.id}) ${stripNoisyContent(s.statement, 300)}`).join('; ')}`
       : '';
 
     const prompt = `Bạn là chuyên gia giảng dạy môn Hóa học THPT và Chuyên Hóa Việt Nam. Hãy viết lời giải chi tiết, rõ ràng, khoa học cho câu hỏi sau:
-Nội dung: ${body.content.slice(0, 2000)}
+Nội dung: ${cleanContent}
 Dạng câu: ${body.type || ''}
 ${optionsLine}
 ${body.correctOptionId ? `Đáp án đúng: ${body.correctOptionId}` : ''}

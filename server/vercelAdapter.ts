@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ApiRequest, ApiResponse } from './examApiHandlers.ts';
+import { enforceApiOriginGuard } from './originGuard.ts';
 
 type ServerlessReq = IncomingMessage & {
   body?: unknown;
@@ -82,10 +83,7 @@ async function parseRequestBody(req: ServerlessReq): Promise<unknown> {
 
 export function createVercelHandler(handler: (req: ApiRequest) => Promise<ApiResponse>) {
   return async function vercelHandler(req: ServerlessReq, res: ServerlessRes): Promise<void> {
-    if ((req.method || '').toUpperCase() === 'OPTIONS') {
-      res.setHeader('Allow', 'GET, POST, HEAD, OPTIONS');
-      res.statusCode = 204;
-      res.end();
+    if (enforceApiOriginGuard(req, res)) {
       return;
     }
 

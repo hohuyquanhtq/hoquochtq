@@ -12,7 +12,6 @@ import {
   persistentLocalCache,
   persistentMultipleTabManager,
   doc,
-  getDocFromServer,
   getDoc,
   collection,
   query,
@@ -58,6 +57,7 @@ import {
   FIRESTORE_DOC_LIMIT_BYTES,
   hydrateQuestionGroups,
 } from '../utils/questionGroupHelper';
+import { logQuotaCheck } from '../utils/quotaLogger';
 
 function cleanEnvStr(val: unknown): string {
   return typeof val === 'string' ? val.trim() : '';
@@ -134,108 +134,19 @@ try {
 }
 
 // ============================================================================
-// SHARED HTQ CHEMISTRY HUB FIRESTORE INSTANCE (dbHub)
-// Kết nối tới project Hub riêng (VD: long-factor-lk4jk) khi có đủ thông tin cấu hình
-// VITE_HUB_FIREBASE_API_KEY; mặc định dùng chung Firestore chính đã cấp phép (db)
-// để tránh lỗi offline do sai API key khác project và vẫn dùng đúng hub_classes /
-// hub_learning_profiles trên Firestore của ứng dụng.
+// EXTERNAL HTQ CHEMISTRY HUB CONNECTION — DISABLED
+// Tắt hoàn toàn kết nối chéo sang project bên ngoài (htq-chemistry-hub / long-factor-lk4jk)
+// và chặn mọi truy vấn thừa tới hub_classes / hub_students / hub_learning_profiles
+// để bảo vệ quota Firestore của HQTest.
 // ============================================================================
-const HUB_APP_NAME = 'htq-chemistry-hub';
-const DEFAULT_HUB_PROJECT_ID = 'long-factor-lk4jk';
+export const EXTERNAL_HUB_SYNC_ENABLED = false;
 
-function resolveHubFirebaseConfig() {
-  const env = (typeof import.meta !== 'undefined' ? (import.meta as any).env : {}) || {};
-  const explicitProjectId = cleanEnvStr(env.VITE_HUB_FIREBASE_PROJECT_ID);
-  const explicitApiKey = cleanEnvStr(env.VITE_HUB_FIREBASE_API_KEY);
-  const explicitDatabaseId =
-    cleanEnvStr(env.VITE_HUB_FIREBASE_DATABASE_ID) ||
-    cleanEnvStr(env.VITE_HUB_FIRESTORE_DATABASE_ID);
-  const projectId = explicitProjectId || DEFAULT_HUB_PROJECT_ID;
-  const authDomain =
-    cleanEnvStr(env.VITE_HUB_FIREBASE_AUTH_DOMAIN) || `${projectId}.firebaseapp.com`;
-  const storageBucket =
-    cleanEnvStr(env.VITE_HUB_FIREBASE_STORAGE_BUCKET) || `${projectId}.firebasestorage.app`;
-  const messagingSenderId = cleanEnvStr(env.VITE_HUB_FIREBASE_MESSAGING_SENDER_ID);
-  const appId = cleanEnvStr(env.VITE_HUB_FIREBASE_APP_ID);
-
-  // Only open a separate cross-project Firestore connection when a dedicated Hub API key is provided
-  const hasExplicitExternalConfig =
-    Boolean(explicitApiKey) &&
-    (projectId !== resolvedConfig.projectId ||
-      (Boolean(explicitDatabaseId) && explicitDatabaseId !== resolvedConfig.firestoreDatabaseId));
-
-  return {
-    projectId: hasExplicitExternalConfig ? projectId : resolvedConfig.projectId,
-    configuredExternalProjectId: projectId,
-    apiKey: hasExplicitExternalConfig ? explicitApiKey : resolvedConfig.apiKey,
-    authDomain: hasExplicitExternalConfig ? authDomain : resolvedConfig.authDomain,
-    storageBucket: hasExplicitExternalConfig ? storageBucket : resolvedConfig.storageBucket,
-    ...(messagingSenderId ? { messagingSenderId } : {}),
-    ...(appId ? { appId } : {}),
-    firestoreDatabaseId: hasExplicitExternalConfig
-      ? explicitDatabaseId
-      : resolvedConfig.firestoreDatabaseId,
-    hasExplicitExternalConfig,
-  };
-}
-
-const resolvedHubConfig = resolveHubFirebaseConfig();
-let hubApp: FirebaseApp = app;
-let dbHub: Firestore = db;
-let hubInitError: string | null = firebaseInitError;
-let hubFallbackToPrimary = !resolvedHubConfig.hasExplicitExternalConfig;
-
-if (resolvedHubConfig.hasExplicitExternalConfig) {
-  try {
-    const existingHubApp = getApps().find((a) => a.name === HUB_APP_NAME);
-    hubApp =
-      existingHubApp ||
-      initializeApp(
-        {
-          projectId: resolvedHubConfig.projectId,
-          apiKey: resolvedHubConfig.apiKey,
-          authDomain: resolvedHubConfig.authDomain,
-          storageBucket: resolvedHubConfig.storageBucket,
-          ...(resolvedHubConfig.messagingSenderId
-            ? { messagingSenderId: resolvedHubConfig.messagingSenderId }
-            : {}),
-          ...(resolvedHubConfig.appId ? { appId: resolvedHubConfig.appId } : {}),
-        },
-        HUB_APP_NAME
-      );
-
-    try {
-      const hubCacheSettings = {
-        experimentalAutoDetectLongPolling: true,
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      };
-      dbHub = resolvedHubConfig.firestoreDatabaseId
-        ? initializeFirestore(hubApp, hubCacheSettings, resolvedHubConfig.firestoreDatabaseId)
-        : initializeFirestore(hubApp, hubCacheSettings);
-    } catch {
-      // Firestore already initialized for this app instance (e.g. HMR/reload)
-      dbHub = resolvedHubConfig.firestoreDatabaseId
-        ? getFirestore(hubApp, resolvedHubConfig.firestoreDatabaseId)
-        : getFirestore(hubApp);
-    }
-    hubInitError = null;
-    hubFallbackToPrimary = false;
-  } catch (err) {
-    hubInitError = null;
-    hubFallbackToPrimary = true;
-    console.warn(
-      '[HQTest dbHub] Không thể khởi tạo Firestore Hub riêng, tự động dùng Firestore chính:',
-      err
-    );
-    hubApp = app;
-    dbHub = db;
-  }
-}
+const hubApp: FirebaseApp = app;
+const dbHub: Firestore = db;
+const hubInitError: string | null = 'External Hub sync is disabled for HQTest quota protection.';
 
 export function getActiveHubDb(): Firestore {
-  return hubFallbackToPrimary ? db : dbHub;
+  return db;
 }
 
 export { app, db, auth, firebaseInitError, hubApp, dbHub, hubInitError };
@@ -247,15 +158,12 @@ export function getHubFirebaseInfo(): {
   initError: string | null;
   isExternalHub: boolean;
 } {
-  const usingExternal = resolvedHubConfig.hasExplicitExternalConfig && !hubFallbackToPrimary;
   return {
-    projectId: usingExternal ? resolvedHubConfig.projectId : resolvedConfig.projectId,
-    databaseId: usingExternal
-      ? resolvedHubConfig.firestoreDatabaseId || '(default)'
-      : resolvedConfig.firestoreDatabaseId || '(default)',
-    initialized: !firebaseInitError && !hubInitError,
-    initError: hubInitError || firebaseInitError,
-    isExternalHub: usingExternal,
+    projectId: resolvedConfig.projectId,
+    databaseId: resolvedConfig.firestoreDatabaseId || '(default)',
+    initialized: !firebaseInitError,
+    initError: firebaseInitError,
+    isExternalHub: false,
   };
 }
 
@@ -288,51 +196,7 @@ export function getFirebaseProjectInfo(): {
   };
 }
 
-// Firestore connectivity probe — run at most once per browser session to save daily read quota
-const CONN_CHECK_SESSION_KEY = 'hqtest_fs_conn_checked_v1';
-const HUB_CONN_CHECK_SESSION_KEY = 'hqtest_hub_fs_conn_checked_v1';
-
-async function testFirestoreConnection(): Promise<void> {
-  if (firebaseInitError) return;
-  try {
-    if (window.sessionStorage.getItem(CONN_CHECK_SESSION_KEY) === '1') return;
-    window.sessionStorage.setItem(CONN_CHECK_SESSION_KEY, '1');
-  } catch {
-    // proceed if sessionStorage unavailable
-  }
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Firebase Firestore client is offline. Please verify firebase-applet-config.json.');
-    }
-  }
-}
-async function testHubFirestoreConnection(): Promise<void> {
-  if (!resolvedHubConfig.hasExplicitExternalConfig || hubFallbackToPrimary || hubInitError) return;
-  try {
-    if (window.sessionStorage.getItem(HUB_CONN_CHECK_SESSION_KEY) === '1') return;
-    window.sessionStorage.setItem(HUB_CONN_CHECK_SESSION_KEY, '1');
-  } catch {
-    // proceed if sessionStorage unavailable
-  }
-  try {
-    await getDocFromServer(doc(dbHub, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      hubFallbackToPrimary = true;
-      console.warn(
-        `[HQTest dbHub] External Hub (${resolvedHubConfig.projectId}) không phản hồi, chuyển sang dùng Firestore chính (${resolvedConfig.projectId}).`
-      );
-    }
-  }
-}
-if (typeof window !== 'undefined') {
-  void testFirestoreConnection();
-  if (resolvedHubConfig.hasExplicitExternalConfig) {
-    void testHubFirestoreConnection();
-  }
-}
+// Startup Firestore connectivity probe removed to save daily server read quota.
 
 export enum OperationType {
   CREATE = 'create',
@@ -988,6 +852,7 @@ export async function syncExamToFirestore(
 
   try {
     await batch.commit();
+    logQuotaCheck('FS_BATCH_WRITE', `exams/${safeId} (+status,public,keys)`, { docs: 4 });
     // Xóa cache localStorage & sessionStorage khi giáo viên cập nhật đề thi mới
     clearExamLocalStorageCache({
       examId: safeId,
@@ -1019,6 +884,7 @@ export async function deleteExamFromFirestore(exam: Exam): Promise<void> {
   }
   try {
     await batch.commit();
+    logQuotaCheck('FS_DELETE', `exams/${safeId} (+status,public,keys)`, { docs: normalizedCode ? 4 : 1 });
     // Xóa cache localStorage khi giáo viên xóa đề thi
     clearExamLocalStorageCache({
       examId: safeId,
@@ -1040,8 +906,9 @@ export async function deleteExamFromFirestore(exam: Exam): Promise<void> {
 export async function fetchTeacherExamsFromFirestore(uid: string): Promise<Exam[]> {
   if (firebaseInitError || !uid) return [];
   try {
-    const q = query(collection(db, 'exams'), where('ownerId', '==', uid));
+    const q = query(collection(db, 'exams'), where('ownerId', '==', uid), limit(300));
     const snap = await getDocs(q);
+    logQuotaCheck('FS_READ_QUERY', 'exams (teacher)', { docs: snap.size });
     return snap.docs.map((d) => {
       const data = d.data() as Exam;
       return {
@@ -1054,7 +921,7 @@ export async function fetchTeacherExamsFromFirestore(uid: string): Promise<Exam[
   }
 }
 
-const SUBMISSIONS_QUERY_LIMIT = 500;
+const SUBMISSIONS_QUERY_LIMIT = 300;
 
 export async function fetchTeacherSubmissionsFromFirestore(
   uid: string,
@@ -1075,6 +942,7 @@ export async function fetchTeacherSubmissionsFromFirestore(
         const allSnap = await getDocs(
           query(collection(db, 'submissions'), limit(SUBMISSIONS_QUERY_LIMIT))
         );
+        logQuotaCheck('FS_READ_QUERY', 'submissions (admin)', { docs: allSnap.size });
         return mapSnap(allSnap);
       } catch (adminErr) {
         console.warn('[HQTest Firestore] Admin full submissions query fallback to ownerId:', adminErr);
@@ -1086,6 +954,7 @@ export async function fetchTeacherSubmissionsFromFirestore(
       limit(SUBMISSIONS_QUERY_LIMIT)
     );
     const snap = await getDocs(q);
+    logQuotaCheck('FS_READ_QUERY', 'submissions (teacher)', { docs: snap.size });
     return mapSnap(snap);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'submissions');
@@ -1114,10 +983,17 @@ export function subscribeTeacherSubmissions(
           limit(SUBMISSIONS_QUERY_LIMIT)
         );
 
+    logQuotaCheck('FS_LISTENER_ATTACH', `submissions (${useAllScope ? 'admin' : 'teacher'})`, {
+      limit: SUBMISSIONS_QUERY_LIMIT,
+    });
     activeUnsub = onSnapshot(
       q,
       (snap) => {
         if (disposed) return;
+        logQuotaCheck('FS_LISTENER_EVENT', `submissions (${useAllScope ? 'admin' : 'teacher'})`, {
+          docs: snap.docChanges().length || snap.size,
+          totalSize: snap.size,
+        });
         const list = snap.docs
           .map((d) => {
             const data = d.data() as StudentSubmission;
@@ -1151,6 +1027,7 @@ export function subscribeTeacherSubmissions(
   return () => {
     disposed = true;
     if (activeUnsub) {
+      logQuotaCheck('FS_LISTENER_DETACH', 'submissions');
       activeUnsub();
       activeUnsub = null;
     }
@@ -1316,6 +1193,7 @@ export async function fetchPublicExamFromFirestore(
       let needsStatusFallback = false;
       try {
         const publicSnap = await getDoc(doc(db, 'publicExams', code));
+        logQuotaCheck('FS_READ_DOC', `publicExams/${code}`, { exists: publicSnap.exists() });
         if (publicSnap.exists()) {
           const pubData = publicSnap.data() as Exam & { ownerId?: string };
           const sanitizedExam = sanitizeExamForStudent({
@@ -1400,6 +1278,7 @@ export async function fetchPublicExamFromFirestore(
       // Fallback cho đề đang đóng hoặc đề có mật khẩu: đọc metadata nhẹ từ `examStatus/{code}`
       try {
         const statusSnap = await getDoc(doc(db, 'examStatus', code));
+        logQuotaCheck('FS_READ_DOC', `examStatus/${code}`, { exists: statusSnap.exists() });
         if (!statusSnap.exists()) continue;
 
         const statusData = statusSnap.data() as {
@@ -1808,6 +1687,7 @@ export async function saveSubmissionToFirestore(
 
   try {
     await setDoc(doc(db, 'submissions', safeSubId), payload);
+    logQuotaCheck('FS_WRITE', `submissions/${safeSubId}`, { docs: 1 });
     invalidateCacheByPrefix('student_ws:');
     invalidateCacheByPrefix('teacher_ws:');
     return true;
@@ -1830,6 +1710,7 @@ export async function saveSubmissionSnapshotToFirestore(
   });
   try {
     await setDoc(doc(db, 'submissionSnapshots', safeSubId), payload);
+    logQuotaCheck('FS_WRITE', `submissionSnapshots/${safeSubId}`, { docs: 1 });
     setCachedValue(`sub_snapshot:${safeSubId}`, snapshot, EXAM_LOOKUP_CACHE_TTL_MS);
     return true;
   } catch (error) {
@@ -1848,6 +1729,7 @@ export async function fetchSubmissionSnapshotFromFirestore(
   if (cached) return cached;
   try {
     const snap = await getDoc(doc(db, 'submissionSnapshots', safeSubId));
+    logQuotaCheck('FS_READ_DOC', `submissionSnapshots/${safeSubId}`, { exists: snap.exists() });
     if (!snap.exists()) return null;
     const record = snap.data() as SubmissionSnapshotRecord;
     setCachedValue(cacheKey, record, EXAM_LOOKUP_CACHE_TTL_MS);
@@ -1869,6 +1751,7 @@ export async function fetchStudentSubmissionsFromFirestore(
       limit(SUBMISSIONS_QUERY_LIMIT)
     );
     const snap = await getDocs(q);
+    logQuotaCheck('FS_READ_QUERY', 'submissions (student)', { docs: snap.size });
     return snap.docs
       .map((d) => {
         const data = d.data() as StudentSubmission;

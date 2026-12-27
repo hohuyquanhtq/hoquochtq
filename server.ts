@@ -17,6 +17,7 @@ import {
   sanitizeSensitiveLogText,
 } from './lib/firebase-admin.ts';
 import { hasServiceAccountConfigured, resolveServerFirebaseConfig } from './server/firebaseServerAuth.ts';
+import { enforceApiOriginGuard } from './server/originGuard.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
@@ -25,6 +26,12 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '4mb' }));
+
+  // Block untrusted cross-origin requests (including external htq-chem-hub origins) on all /api routes
+  app.use('/api', (req, res, next) => {
+    if (enforceApiOriginGuard(req, res)) return;
+    next();
+  });
 
   const handlers = createExamApiHandlers();
   const publicLinkHandlers = createPublicExamLinkHandlers();
@@ -160,7 +167,6 @@ async function startServer() {
   app.all('/api/gemini/classify-levels', wrapExpress(handleClassifyCognitiveLevels));
   app.all('/api/gemini/explain', wrapExpress(handleExplainChemistryQuestion));
   app.all('/api/ai/learning-path', wrapExpress(handleGenerateLearningPath));
-  app.all('/api/hub/learning-path', wrapExpress(handleGenerateLearningPath));
   app.all('/api/learning-path', wrapExpress(handleGenerateLearningPath));
   app.all('/api/gemini/learning-path', wrapExpress(handleGenerateLearningPath));
   app.use('/api', (req, res) => {
