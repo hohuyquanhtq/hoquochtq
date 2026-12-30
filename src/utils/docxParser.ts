@@ -256,10 +256,61 @@ export async function parsePdfExam(
 }
 
 /**
+ * Safely strips stray / fragmented single-asterisk italic markers outside LaTeX math
+ * ($...$, $$...$$, \(...\), \[...\]) and Markdown bold (**...**).
+ * Converts legacy single-asterisk italic prose (*text*) into safe <i>text</i>,
+ * removes punctuation-only italic wrappers (*,*, *.*), and cleans empty "* *".
+ */
+export function cleanStrayItalicAsterisks(input: string): string {
+  if (!input || !input.includes('*')) return input;
+
+  const protectedBlocks: string[] = [];
+  const hold = (raw: string) => {
+    const idx = protectedBlocks.length;
+    protectedBlocks.push(raw);
+    return `\uE002HQMATH_${idx}\uE003`;
+  };
+
+  // Protect LaTeX math, HTML tags/tables/images, and Markdown bold (**...**)
+  let working = input
+    .replace(/\$\$[\s\S]*?\$\$/g, hold)
+    .replace(/(?<!\\)\$(?!\$)([^\n$]+?)(?<!\\)\$/g, hold)
+    .replace(/\\\[[\s\S]*?\\\]/g, hold)
+    .replace(/\\\([\s\S]*?\\\)/g, hold)
+    .replace(/<table\b[^>]*>[\s\S]*?<\/table>/gi, hold)
+    .replace(/<math\b[^>]*>[\s\S]*?<\/math>/gi, hold)
+    .replace(/<img\b[^>]*\/?>/gi, hold)
+    .replace(/\*\*(?!\s)([^\n*]+?)(?<!\s)\*\*/g, hold);
+
+  // 1. Remove empty asterisk pairs like "* *"
+  working = working.replace(/(?<!\*)\*\s+\*(?!\*)/g, ' ');
+
+  // 2. Strip italic asterisks around pure punctuation / connectors (e.g. "*,*", "*.*", "*;*")
+  working = working.replace(/(?<!\*)\*(\s*[,.;:!?()[\]–—\-]+\s*)\*(?!\*)/g, '$1');
+
+  // 3. Convert fragmented single-asterisk italic text (*text*) into safe HTML <i>text</i>
+  working = working.replace(/(?<!\*)\*([^\n*]+?)\*(?!\*)/g, (_m, inner: string) => {
+    const trimmed = inner.trim();
+    if (!trimmed) return ' ';
+    if (!/[\p{L}\p{N}]/u.test(trimmed)) return inner;
+    return `<i>${trimmed}</i>`;
+  });
+
+  // 4. Clean any remaining isolated stray single "*" right next to whitespace/boundaries/math tokens
+  working = working.replace(/(^|[\s\uE003])\*(?=$|[\s.,;:!?)\]\uE002])/g, '$1');
+
+  // 5. Merge adjacent <i>...</i> tags separated only by whitespace
+  working = working.replace(/<\/i>(\s*)<i>/g, '$1');
+
+  return working.replace(/\uE002HQMATH_(\d+)\uE003/g, (_m, idx) => protectedBlocks[Number(idx)] || '');
+}
+
+/**
  * Cleans trailing unmatched markdown bold markers (e.g. from Word run splitting "**Câu 1.** **Text**" or "**Câu 1. Text**")
+ * and stray fragmented italic asterisks outside math expressions.
  */
 function cleanStrayBoldEdge(text: string): string {
-  let cleaned = text.trim();
+  let cleaned = cleanStrayItalicAsterisks(text).trim();
   const boldMarkerCount = (cleaned.match(/\*\*/g) || []).length;
   if (boldMarkerCount % 2 === 1) {
     if (cleaned.startsWith('**')) {
@@ -445,9 +496,9 @@ export function extractPart2Statements(fullText: string): {
 } {
   const { masked, restore } = maskRichBlocks(fullText);
 
-  // Marker regex for lowercase a, b, c, d (allows optional Word bold/HTML wrappers around markers)
+  // Marker regex for lowercase a, b, c, d (allows optional Word bold/italic/HTML wrappers around markers)
   const markerRegex =
-    /(?:^|\n|[\s;,])(?:\*{2,3}|<\/?(?:b|u|strong|i|em)>)*(?:[Ýý]\s*)?(?:\(?([a-d])(?:\*{2,3}|<\/?(?:b|u|strong|i|em)>)*(?:[\)\]]\s*|[\].:\/–—]\s+)|\(([a-d])\)\s+)(?:\*{2,3}|<\/?(?:b|u|strong|i|em)>)*\s*/g;
+    /(?:^|\n|[\s;,])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[Ýý]\s*)?(?:\(?([a-d])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[\)\]]\s*|[\].:\/–—]\s+)|\(([a-d])\)\s+)(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*\s*/g;
   const matches = [...masked.matchAll(markerRegex)];
 
   const subMatches: { letter: 'a' | 'b' | 'c' | 'd'; index: number; fullMatchLength: number }[] = [];
@@ -1036,7 +1087,21 @@ export function parseExamContent(
 
     // 1. Check for Section Header FIRST (PHẦN I/1, PHẦN II/2, PHẦN III/3)
     //    Once recognized, update activeSection and reset any ongoing passage group.
-    const secCandidate = detectSectionHeaderDetailed(line);
+    //    Guard: if we are currently inside an active question and the next line is a sub-statement (a)/A.),
+    //    a semantic-only match is a question lead-in prompt, NOT a new section header.
+    const rawSecCandidate = detectSectionHeaderDetailed(line);
+    const nextNonEmptyLine = lines.slice(idx + 1).find((l) => l.trim().length > 0) || '';
+    const nextLooksLikeQuestionChoice =
+      /^(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*\s*(?:[Ýý]\s*)?(?:\(?[a-dA-D](?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*[\)\].:])\s+/i.test(
+        nextNonEmptyLine.trim()
+      );
+    const secCandidate =
+      rawSecCandidate &&
+      activeBlock &&
+      rawSecCandidate.method === 'semantic_header' &&
+      nextLooksLikeQuestionChoice
+        ? null
+        : rawSecCandidate;
     if (secCandidate) {
       flushActiveBlock();
       collectingGroup = null;

@@ -1039,17 +1039,26 @@ function serializeParagraphTokens(tokens: ParagraphToken[]): string {
       }
 
       let formattedCore = core;
+      const hasVisibleWordOrNum = /[\p{L}\p{N}]/u.test(core);
       if (tok.strike) formattedCore = `<s>${formattedCore}</s>`;
       if (tok.underline) formattedCore = `<u>${formattedCore}</u>`;
-      if (tok.bold && tok.italic) formattedCore = `***${formattedCore}***`;
-      else if (tok.bold) formattedCore = `**${formattedCore}**`;
-      else if (tok.italic) formattedCore = `*${formattedCore}*`;
+      // Use safe HTML <i>...</i> for Word italic instead of Markdown *...*
+      // to prevent fragmented stray asterisks around LaTeX formulas ($...$) and symbols like \mathbb{N}^*.
+      // Skip wrapping punctuation-only runs (e.g. ",", ".", ";") between math runs.
+      if (tok.italic && hasVisibleWordOrNum) {
+        formattedCore = `<i>${formattedCore}</i>`;
+      }
+      if (tok.bold && hasVisibleWordOrNum) {
+        formattedCore = `**${formattedCore}**`;
+      }
 
       out += leadSpace + formattedCore + trailSpace;
     }
   }
 
   return out
+    .replace(/<\/i>(\s+)<i>/g, '$1')
+    .replace(/<\/i><i>/g, '')
     .replace(/\*{4,}/g, '')
     .replace(/[ \t]{2,}/g, ' ');
 }

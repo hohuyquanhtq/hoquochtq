@@ -177,6 +177,32 @@ export function isExamHeaderOrInstructionLine(rawLine: string): boolean {
 }
 
 /**
+ * Detects question-internal lead-in sentences for Part II (True/False), such as:
+ * - "Xét tính đúng sai của các khẳng định sau:"
+ * - "Xét tính đúng, sai của các mệnh đề sau:"
+ * - "Các phát biểu sau đây đúng hay sai?"
+ * These lines belong inside the current question stem and must NEVER be treated
+ * as a top-level exam section header or subtitle.
+ */
+export function isQuestionLeadInPrompt(normText: string): boolean {
+  if (!normText) return false;
+  if (
+    /^(?:xet\s+tinh|hay\s+xet|hay\s+cho\s+biet|xac\s+dinh\s+tinh|cho\s+biet\s+tinh|kiem\s+tra\s+tinh|danh\s+gia\s+tinh|cac\s+(?:khang\s+dinh|menh\s+de|phat\s+bieu|nhan\s+dinh|y\s+kien)|nhung\s+(?:khang\s+dinh|menh\s+de|phat\s+bieu)|moi\s+(?:khang\s+dinh|menh\s+de|phat\s+bieu)|trong\s+cac\s+(?:khang\s+dinh|menh\s+de|phat\s+bieu)|cho\s+cac\s+(?:khang\s+dinh|menh\s+de|phat\s+bieu))\b/i.test(
+      normText
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:tinh\s+dung\s*[,\/\-–—\s]*sai|dung\s+hay\s+sai|la\s+dung\s+hay\s+sai)\b/i.test(normText) &&
+    !/^(?:phan|muc)\s*(?:iii|ii|i|3|2|1)\b/i.test(normText)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Checks if a line is just an exam instruction sub-line directly under a section header,
  * e.g. "TRẮC NGHIỆM ĐÚNG SAI" or "Thí sinh trả lời từ câu 1 đến câu 4..." or "(2,0 điểm)".
  */
@@ -189,6 +215,7 @@ export function isSectionSubtitleLine(rawLine: string): boolean {
 
   const norm = removeDiacritics(cleaned);
   if (/^(?:cau|bai)\s*\d+/i.test(norm)) return false;
+  if (isQuestionLeadInPrompt(norm)) return false;
 
   if (matchExplicitTypeKeyword(norm) !== null) return true;
   if (
@@ -636,10 +663,16 @@ export function detectSectionHeaderDetailed(rawLine: string): SectionDetectionCa
   }
 
   // 3. Semantic headers without Roman numerals: e.g. "TRẮC NGHIỆM ĐÚNG SAI", "CÂU HỎI TRẢ LỜI NGẮN", "TRẮC NGHIỆM NHIỀU LỰA CHỌN"
+  // Strictly reject question-internal lead-in prompts like "Xét tính đúng sai của các khẳng định sau:"
+  // and require a genuine section-header prefix so mid-question sentences never flush activeBlock.
   const semanticType = matchExplicitTypeKeyword(norm);
-  if (semanticType) {
+  if (semanticType && !isQuestionLeadInPrompt(norm)) {
     const words = norm.split(/\s+/).filter(Boolean);
-    if (words.length <= 12 && !looksLikeProseAfterHeader(norm)) {
+    const hasSemanticHeaderStart =
+      /^(?:phan|muc|dang(?:\s+thuc)?|trac\s+nghiem|cau\s+hoi|cac\s+cau\s+hoi|cau\s+trac\s+nghiem|bai\s+tap|dung\s*[-–—\/]\s*sai|tra\s+loi\s+ngan|dien\s+khuyet)\b/i.test(
+        norm
+      );
+    if (hasSemanticHeaderStart && words.length <= 12 && !looksLikeProseAfterHeader(norm)) {
       return {
         type: semanticType,
         method: 'semantic_header',
