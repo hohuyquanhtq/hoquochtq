@@ -496,26 +496,40 @@ export function extractPart2Statements(fullText: string): {
 } {
   const { masked, restore } = maskRichBlocks(fullText);
 
-  // Marker regex for lowercase a, b, c, d (allows optional Word bold/italic/HTML wrappers around markers)
-  const markerRegex =
-    /(?:^|\n|[\s;,])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[Ýý]\s*)?(?:\(?([a-d])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[\)\]]\s*|[\].:\/–—]\s+)|\(([a-d])\)\s+)(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*\s*/g;
-  const matches = [...masked.matchAll(markerRegex)];
+  const collectOrdered = (regex: RegExp) => {
+    const matches = [...masked.matchAll(regex)];
+    const found: { letter: 'a' | 'b' | 'c' | 'd'; index: number; fullMatchLength: number }[] = [];
+    const expectedOrder: ('a' | 'b' | 'c' | 'd')[] = ['a', 'b', 'c', 'd'];
+    let currentExpectedIdx = 0;
 
-  const subMatches: { letter: 'a' | 'b' | 'c' | 'd'; index: number; fullMatchLength: number }[] = [];
-  const expectedOrder: ('a' | 'b' | 'c' | 'd')[] = ['a', 'b', 'c', 'd'];
-  let currentExpectedIdx = 0;
-
-  for (const m of matches) {
-    const letter = (m[1] || m[2]).toLowerCase() as 'a' | 'b' | 'c' | 'd';
-    if (letter === expectedOrder[currentExpectedIdx]) {
-      subMatches.push({
-        letter,
-        index: m.index !== undefined ? m.index : 0,
-        fullMatchLength: m[0].length,
-      });
-      currentExpectedIdx++;
-      if (currentExpectedIdx >= 4) break;
+    for (const m of matches) {
+      const letter = (m[1] || m[2]).toLowerCase() as 'a' | 'b' | 'c' | 'd';
+      if (letter === expectedOrder[currentExpectedIdx]) {
+        found.push({
+          letter,
+          index: m.index !== undefined ? m.index : 0,
+          fullMatchLength: m[0].length,
+        });
+        currentExpectedIdx++;
+        if (currentExpectedIdx >= 4) break;
+      }
     }
+    return found;
+  };
+
+  // Pass 1: Prefer line-start markers (^ / \n) using horizontal whitespace [ \t] only
+  // so mid-sentence variables like "đường thẳng d.\n" NEVER swallow the newline before "b)".
+  const lineStartMarkerRegex =
+    /(?:^|\n)[ \t]*(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[Ýý][ \t]*)?(?:\(?([a-d])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[\)\]](?=[ \t]*\S)[ \t]*|[\].:\/–—][ \t]+)|\(([a-d])\)[ \t]+)(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*[ \t]*/g;
+
+  let subMatches = collectOrdered(lineStartMarkerRegex);
+
+  // Pass 2: Fallback for inline same-line statements (e.g. "a) ... b) ... c) ... d) ..."),
+  // still strictly restricting trailing whitespace to horizontal [ \t] (never consuming \n).
+  if (subMatches.length < 2) {
+    const inlineMarkerRegex =
+      /(?:^|\n|[ \t;,])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[Ýý][ \t]*)?(?:\(?([a-d])(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*(?:[\)\]](?=[ \t]*\S)[ \t]*|[\].:\/–—][ \t]+)|\(([a-d])\)[ \t]+)(?:\*{1,3}|<\/?(?:b|u|strong|i|em)>)*[ \t]*/g;
+    subMatches = collectOrdered(inlineMarkerRegex);
   }
 
   // Must have at least 2 consecutive sub-statements to qualify as Part II
@@ -1404,7 +1418,7 @@ export function parseExamContent(
         grade: defaultGrade,
         topic: 'hoa_dai_cuong',
         level: headerLevelP1 || tagP1.detectedLevel || fallbackLevel,
-        content: tagP1.cleanedContent || rawPromptP1,
+        content: cleanStrayBoldEdge(tagP1.cleanedContent || rawPromptP1),
         options: mcResult.options,
         correctOptionId: correctOptId,
         recognitionSource: detectedKey ? 'answer_table' : mcResult.correctOptionId ? 'question_content' : undefined,
@@ -1451,7 +1465,7 @@ export function parseExamContent(
         grade: defaultGrade,
         topic: 'hoa_vo_co',
         level: headerLevelP2 || tagP2.detectedLevel || fallbackLevel,
-        content: tagP2.cleanedContent || rawPromptP2,
+        content: cleanStrayBoldEdge(tagP2.cleanedContent || rawPromptP2),
         statements: tfResult.statements,
         recognitionSource: detectedTF ? 'answer_table' : 'question_content',
         teacherVerified: tfResult.statements.length >= 2 && allAssigned && !structureMismatchWarning,

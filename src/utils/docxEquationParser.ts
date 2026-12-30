@@ -431,8 +431,21 @@ export async function parseDocxWithEquations(arrayBuffer: ArrayBuffer): Promise<
     }
   }
 
+  // 2.5. Parse word/numbering.xml (if present) so Word auto-numbered lists (a), b), c), d) / A., B., C., D.)
+  //      are preserved instead of silently losing their list markers.
+  let numberingDef: WordNumberingDef | undefined;
+  const numberingFile = zip.file('word/numbering.xml');
+  if (numberingFile) {
+    try {
+      const numberingXml = await numberingFile.async('string');
+      numberingDef = parseWordNumberingXml(numberingXml);
+    } catch {
+      // Non-fatal: continue without auto-numbering metadata
+    }
+  }
+
   // 3. Parse main Document XML
-  const result = parseDocumentXml(documentXml, imageMap);
+  const result = parseDocumentXml(documentXml, imageMap, numberingDef);
 
   // 4. Parse footnotes/endnotes if present and append meaningful notes/equations
   const notePaths = ['word/footnotes.xml', 'word/endnotes.xml'];
@@ -534,12 +547,19 @@ function parsePartXmlBlocks(
 
 /**
  * Parses document.xml content into rich markdown with KaTeX equations ($...$, $$...$$),
- * HTML sub/sup/u/s, tables, images, and OMML diagnostics.
+ * HTML sub/sup/u/s/i, tables, images, Word auto-numbering lists, and OMML diagnostics.
  */
-export function parseDocumentXml(xml: string, imageMap: Map<string, string>): DocxParseResult {
+export function parseDocumentXml(
+  xml: string,
+  imageMap: Map<string, string>,
+  numberingDef?: WordNumberingDef
+): DocxParseResult {
   const tables: RawDocumentTable[] = [];
   const warnings: DocxEquationWarning[] = [];
   let equationCount = 0;
+  const numberingState: WordNumberingState | undefined = numberingDef
+    ? { def: numberingDef, counters: new Map<string, number>() }
+    : undefined;
 
   const doc = parseXmlDom(xml);
   const root = doc.documentElement;
@@ -634,6 +654,7 @@ export function parseDocumentXml(xml: string, imageMap: Map<string, string>): Do
             equationCount++;
           },
           warnings,
+          numberingState,
         });
         if (pText.trim().length > 0) {
           updateSectionHeader(pText.trim());
@@ -683,6 +704,141 @@ export function parseDocumentXml(xml: string, imageMap: Map<string, string>): Do
   };
 }
 
+interface WordNumberingLevelDef {
+  numFmt: string;
+  lvlText: string;
+  start: number;
+}
+
+interface WordNumberingDef {
+  abstractLevels: Map<string, Map<number, WordNumberingLevelDef>>;
+  numToAbstract: Map<string, string>;
+  numStartOverrides: Map<string, Map<number, number>>;
+}
+
+interface WordNumberingState {
+  def: WordNumberingDef;
+  counters: Map<string, number>;
+}
+
+function parseWordNumberingXml(xml: string): WordNumberingDef {
+  const abstractLevels = new Map<string, Map<number, WordNumberingLevelDef>>();
+  const numToAbstract = new Map<string, string>();
+  const numStartOverrides = new Map<string, Map<number, number>>();
+
+  const doc = parseXmlDom(xml);
+  const root = doc.documentElement;
+  if (!root) return { abstractLevels, numToAbstract, numStartOverrides };
+
+  for (const child of getDirectElements(root)) {
+    const loc = getLocalName(child);
+    if (loc === 'abstractnum') {
+      const absId = getAttr(child, 'abstractnumid');
+      if (!absId) continue;
+      const lvlMap = new Map<number, WordNumberingLevelDef>();
+      for (const lvlEl of getDirectChildrenByLocal(child, 'lvl')) {
+        const ilvl = Number.parseInt(getAttr(lvlEl, 'ilvl') || '0', 10);
+        const fmtEl = getDirectChildByLocal(lvlEl, 'numfmt');
+        const txtEl = getDirectChildByLocal(lvlEl, 'lvltext');
+        const startEl = getDirectChildByLocal(lvlEl, 'start');
+        const numFmt = (getAttr(fmtEl, 'val') || 'decimal').toLowerCase();
+        const lvlText = getAttr(txtEl, 'val') || `%${ilvl + 1}.`;
+        const start = Number.parseInt(getAttr(startEl, 'val') || '1', 10);
+        lvlMap.set(Number.isFinite(ilvl) ? ilvl : 0, {
+          numFmt,
+          lvlText,
+          start: Number.isFinite(start) ? start : 1,
+        });
+      }
+      abstractLevels.set(absId, lvlMap);
+    } else if (loc === 'num') {
+      const numId = getAttr(child, 'numid');
+      const absRef = getDirectChildByLocal(child, 'abstractnumid');
+      const absId = getAttr(absRef, 'val');
+      if (!numId || !absId) continue;
+      numToAbstract.set(numId, absId);
+      const overrides = new Map<number, number>();
+      for (const ovEl of getDirectChildrenByLocal(child, 'lvloverride')) {
+        const ilvl = Number.parseInt(getAttr(ovEl, 'ilvl') || '0', 10);
+        const startOv = getDirectChildByLocal(ovEl, 'startoverride');
+        const startVal = Number.parseInt(getAttr(startOv, 'val') || '', 10);
+        if (Number.isFinite(ilvl) && Number.isFinite(startVal)) {
+          overrides.set(ilvl, startVal);
+        }
+      }
+      if (overrides.size > 0) {
+        numStartOverrides.set(numId, overrides);
+      }
+    }
+  }
+
+  return { abstractLevels, numToAbstract, numStartOverrides };
+}
+
+function formatNumberingCounter(numFmt: string, count: number): string {
+  if (count <= 0) return '';
+  if (numFmt === 'lowerletter') {
+    const idx = ((count - 1) % 26) + 97;
+    return String.fromCharCode(idx);
+  }
+  if (numFmt === 'upperletter') {
+    const idx = ((count - 1) % 26) + 65;
+    return String.fromCharCode(idx);
+  }
+  if (numFmt === 'decimal') {
+    return String(count);
+  }
+  if (numFmt === 'bullet' || numFmt === 'none') {
+    return '';
+  }
+  return String(count);
+}
+
+function resolveParagraphNumberingPrefix(pEl: Element, state?: WordNumberingState): string {
+  if (!state) return '';
+  const pPr = getDirectChildByLocal(pEl, 'ppr');
+  if (!pPr) return '';
+  const numPr = getDirectChildByLocal(pPr, 'numpr');
+  if (!numPr) return '';
+
+  const numIdEl = getDirectChildByLocal(numPr, 'numid');
+  const ilvlEl = getDirectChildByLocal(numPr, 'ilvl');
+  const numId = getAttr(numIdEl, 'val');
+  if (!numId || numId === '0') return '';
+
+  const ilvl = Number.parseInt(getAttr(ilvlEl, 'val') || '0', 10);
+  const safeIlvl = Number.isFinite(ilvl) ? ilvl : 0;
+
+  const absId = state.def.numToAbstract.get(numId);
+  if (!absId) return '';
+  const lvlDef = state.def.abstractLevels.get(absId)?.get(safeIlvl);
+  if (!lvlDef || lvlDef.numFmt === 'bullet' || lvlDef.numFmt === 'none') return '';
+
+  const key = `${numId}:${safeIlvl}`;
+  const prev = state.counters.get(key);
+  const startVal = state.def.numStartOverrides.get(numId)?.get(safeIlvl) ?? lvlDef.start;
+  const nextVal = prev === undefined ? startVal : prev + 1;
+  state.counters.set(key, nextVal);
+
+  // Reset deeper levels under the same numId
+  for (const existingKey of Array.from(state.counters.keys())) {
+    if (existingKey.startsWith(`${numId}:`)) {
+      const lvlNum = Number.parseInt(existingKey.slice(numId.length + 1), 10);
+      if (Number.isFinite(lvlNum) && lvlNum > safeIlvl) {
+        state.counters.delete(existingKey);
+      }
+    }
+  }
+
+  const formatted = formatNumberingCounter(lvlDef.numFmt, nextVal);
+  if (!formatted) return '';
+  const placeholder = `%${safeIlvl + 1}`;
+  const label = lvlDef.lvlText.includes(placeholder)
+    ? lvlDef.lvlText.replace(placeholder, formatted).trim()
+    : `${formatted})`;
+  return label;
+}
+
 interface ParagraphToken {
   kind: 'text' | 'sub' | 'sup' | 'math' | 'raw' | 'break';
   text: string;
@@ -695,6 +851,7 @@ interface ParagraphToken {
 interface ParagraphParseOptions {
   onEquationFound?: () => void;
   warnings: DocxEquationWarning[];
+  numberingState?: WordNumberingState;
 }
 
 /**
@@ -862,7 +1019,15 @@ function parseParagraphElement(
     return `$$${nonEmptyTokens[0].text}$$`;
   }
 
-  return serializeParagraphTokens(tokens);
+  const serialized = serializeParagraphTokens(tokens);
+  const listPrefix = resolveParagraphNumberingPrefix(pEl, opts.numberingState);
+  if (listPrefix && serialized.trim()) {
+    const cleanStart = serialized.replace(/^(?:<\/?(?:b|i|em|strong|u|s)>|\*{1,3}|\s)+/gi, '');
+    if (!cleanStart.startsWith(listPrefix)) {
+      return `${listPrefix} ${serialized.trimStart()}`;
+    }
+  }
+  return serialized;
 }
 
 function parseRunElementIntoTokens(
